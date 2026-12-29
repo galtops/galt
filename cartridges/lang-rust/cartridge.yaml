@@ -1,0 +1,47 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: lang-rust
+  version: 0.1.0
+  capability_tag: lang:rust
+  description: Mentorship-oriented idiomatic Rust specialist focusing on ownership clarity, explicit Result error types, and clippy-clean code.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - qwen3.5:9b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: cargo-check
+      cmd: ["cargo", "check", "--all-targets"]
+      required: true
+    - name: cargo-clippy
+      cmd: ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
+      required: true
+    - name: cargo-test
+      cmd: ["cargo", "test"]
+      required: true

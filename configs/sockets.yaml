@@ -1,0 +1,46 @@
+version: 1
+
+# Pinned Clean-Room Base Model Sockets for Galt Cartridges & Phase 4 QLoRA Forge.
+# Every socket listed here carries a verified permissive open-source license
+# (Apache-2.0) compatible with ADR-001 clean-room adapter distribution, matching
+# the Qwen 3.5 / 3.6 / 3.8 hybrid Gated DeltaNet + Full-Attention checkpoints.
+sockets:
+  - id: qwen3.5-4b-apache2
+    hf_repo: Qwen/Qwen3.5-4B
+    local_model_tag: qwen3.5:4b
+    license: Apache-2.0
+    context_window: 262144
+    target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "gate_proj", "up_proj", "down_proj"]
+    default_lora_rank: 16
+    default_lora_alpha: 32
+    default_max_seq_len: 4096
+
+  - id: qwen3.5-9b-apache2
+    hf_repo: Qwen/Qwen3.5-9B
+    local_model_tag: qwen3.5:9b
+    license: Apache-2.0
+    context_window: 262144
+    target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "gate_proj", "up_proj", "down_proj"]
+    default_lora_rank: 16
+    default_lora_alpha: 32
+    default_max_seq_len: 4096
+
+  - id: qwen3.8-27b-apache2
+    hf_repo: Qwen/Qwen3.8-27B
+    local_model_tag: qwen3.8:27b
+    license: Apache-2.0
+    context_window: 262144
+    target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj", "gate_proj", "up_proj", "down_proj"]
+    default_lora_rank: 16
+    default_lora_alpha: 32
+    default_max_seq_len: 4096
+
+  - id: qwen3.6-35b-apache2
+    hf_repo: Qwen/Qwen3.6-35B-A3B
+    local_model_tag: qwen3.6:35b
+    license: Apache-2.0
+    context_window: 262144
+    target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"]
+    default_lora_rank: 16
+    default_lora_alpha: 32
+    default_max_seq_len: 4096

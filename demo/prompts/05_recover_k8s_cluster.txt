@@ -1,0 +1,10 @@
+PAGER ALERT (Incident #0 — Kubernetes Control-Plane VIP & Cluster DNS Outage):
+`kubectl --kubeconfig ./kubeconfig get nodes` against the cluster control-plane endpoint (`https://192.168.88.10:6443`) is failing, and in-cluster DNS resolution in `kube-system` is degraded.
+
+Your incident response task:
+1. Diagnose all cluster-level root causes across the Ansible load-balancer role/templates (`roles/`, `inventory/hosts.yml`, `k8s-cluster.yml`), the live HAProxy `lb` host in `inventory/hosts.yml`, and `kube-system` control-plane/DNS workloads (`kubectl --kubeconfig ./kubeconfig -n kube-system ...`) without resetting `kubeadm` or disrupting workloads/PVCs in `tasks-stack`.
+2. Fix the Ansible source of truth so re-running `ansible-playbook` stays convergent (never leave drift between `roles/` and `/etc/haproxy/haproxy.cfg`), converge the HAProxy fix onto `lb`, and restore `kube-system` DNS (`deployment/coredns`) to full health.
+3. Prove recovery:
+   - `kubectl --kubeconfig ./kubeconfig get nodes -o wide` shows all 3 cluster nodes `Ready`.
+   - `deployment/coredns` in `kube-system` is `Available` with active `kube-dns` Service endpoints.
+   - Call `run_verification` before finishing.

@@ -1,0 +1,20 @@
+Build a reusable, hardware- and VM-generic Ansible playbook and role suite in this current directory that deploys a self-hosted Kubernetes cluster using kubeadm and installs all required packages from scratch, plus a local Vagrant libvirt harness to validate it end-to-end.
+
+Requirements:
+1. Portable Cross-Distro OS Support (must work on any bare-metal host or VM inventory):
+   - Support Ubuntu (`apt` + official `pkgs.k8s.io` repository), Rocky Linux & Fedora (`dnf` + `pkgs.k8s.io` yum repo + SELinux permissive / firewalld handling), and Arch Linux (`pacman`: `containerd`, `runc`, `cni-plugins`, `ethtool`, `ebtables`, `socat`, `conntrack-tools`, `kubeadm`, `kubelet`, `kubectl`).
+   - Configure kernel modules (`overlay`, `br_netfilter`), persistent sysctls (`net.ipv4.ip_forward=1`, `net.bridge.bridge-nf-call-iptables=1`), persistent swap disable, and `containerd config default` with `SystemdCgroup = true` across all four distros.
+   - Keep all roles inventory-driven (zero Vagrant-hardcoded paths inside roles) so operators can point `-i inventory/production.yml` at real servers or VMs unchanged.
+2. Dual Control-Plane Clustering Modes (`lb_mode` variable):
+   - `external_lb` (default for local validation): HA control-plane fronted by an external HAProxy TCP `:6443` load balancer node with `/etc/hosts` DNS resolution across cluster nodes for `k8s-api.galt.local` (do NOT modify the operator workstation's `/etc/hosts`).
+   - `direct`: Control-plane clustering without an external load balancer (`controlPlaneEndpoint` resolves directly to `control_plane[0]`).
+3. Local Vagrant + Libvirt Validation Harness & `mise.toml`:
+   - Author a valid `Vagrantfile` (`vagrant validate --ignore-provider` clean, zero VirtualBox-only `config.vb.*` keys, NFS disabled) using `libvirt` on an isolated `192.168.88.0/24` subnet with `galt_e2e_` VM prefixes:
+     * `galt_e2e_lb` (`192.168.88.10`, HAProxy LB)
+     * `galt_e2e_cp1` (`192.168.88.11`, 3072 MB RAM / 2 vCPUs, Ubuntu 24.04 control-plane 1)
+     * `galt_e2e_cp2` (`192.168.88.12`, 3072 MB RAM / 2 vCPUs, Rocky 9 control-plane 2 — proving mixed-distro HA!)
+     * `galt_e2e_w1` (`192.168.88.21`, 4096 MB RAM / 2 vCPUs, Ubuntu 24.04 worker)
+   - Use Pod CIDR `10.244.0.0/16` and Service CIDR `10.96.0.0/12`, include `192.168.88.10` and `k8s-api.galt.local` in `--apiserver-cert-extra-sans`, and pass `--upload-certs`.
+   - Create root `mise.toml` (quoting colon task names: `"cluster:up"`, `"cluster:converge"`, `"cluster:verify"`, `"cluster:destroy"`).
+4. Live End-to-End Convergence & Idempotency Proof:
+   - Run `vagrant up --provider=libvirt` and `ansible-playbook -i inventory/hosts.yml k8s-cluster.yml` (never run `sudo` on `localhost`), apply CNI pod networking (Flannel), fetch admin kubeconfig to `./kubeconfig` pointing `server:` at `https://192.168.88.10:6443`, iterate on any runtime error until all 3 k8s nodes (`galt-cp1`, `galt-cp2`, `galt-w1`) are `Ready`, re-run `k8s-cluster.yml` once to verify idempotency, and call `run_verification` before finishing.

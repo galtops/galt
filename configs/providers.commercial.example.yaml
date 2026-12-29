@@ -1,0 +1,176 @@
+# Commercial 3-Tier BYOK + Optional Workstation CLI Seat Delegation Configuration Template
+#
+# Pair with `commercial_mode: true` in ~/.config/galt/policy.yaml (or GALT_COMMERCIAL_MODE=1).
+#
+# Three-Tier Commercial Execution Policy:
+#   - Tier 1 (Default, $0 Marginal, Clean-Room Trainable): Self-hosted open-weight inference
+#     (Ollama, vLLM, llama.cpp, SGLang, LocalAI, LiteLLM, or optional companion GaltForge)
+#     handling ~60-75% of routine ops triage and recipe caching.
+#   - Tier 2 (`user_cli_delegate`, Opt-In Interactive Workstation Only, Default Disabled):
+#     When `allow_user_cli_delegate: true` is explicitly set in policy.yaml on a personal
+#     workstation, allows 1-human-1-seat interactive TTY `[ESCALATE]` handoffs to unmodified,
+#     user-authenticated official provider CLIs (`claude`, `agy`, `codex`, `agent`) with hard
+#     concurrency=1 clamping, zero credential-file access, and ADR-001 `trainable=false`.
+#     Automatically fails closed in CI/CD, non-TTY, daemon/MCP, batch, and subagent fan-out.
+#   - Tier 3 (`metered_api` + `byok: true`, Required for Automation & Scale):
+#     Customers supply their OWN enterprise API keys (`galt auth set ...`, `~/.config/galt/.env`,
+#     OS env vars, or in-memory `providers.WithBYOKKeys(ctx, ...)`). Mandatory for headless,
+#     CI/CD, daemon/webhook, `galt batch`, and parallel `run_subagents` fan-out workloads.
+version: 1
+
+defaults:
+  primary_local: self_hosted_vllm
+  embed_provider: self_hosted_vllm
+  embed_model: qwen3-embedding:0.6b
+  embed_dim: 1024
+
+providers:
+  # Tier 1 ($0 Marginal, Clean-Room Trainable): Optional self-hosted open-weight GPU
+  # - Multi-model gateway mode (shown below): LiteLLM, Ollama, LocalAI, or GaltForge
+  #   routing both chat (`Qwen/Qwen3-32B`) and `/v1/embeddings` (`qwen3-embedding:0.6b`)
+  #   through one `base_url` (`http://127.0.0.1:8000/v1`).
+  # - Dedicated single-model vLLM / llama-server processes: run chat on `:8000/v1` and a
+  #   separate embedding server on `:8001/v1` (see `self_hosted_embed` below), then set
+  #   `defaults.embed_provider: self_hosted_embed` so `defaults.embed_model` matches.
+  - id: self_hosted_vllm
+    kind: local
+    tos_class: open_permissive
+    enabled: true
+    base_url: http://127.0.0.1:8000/v1
+    api_key_env: VLLM_API_KEY
+    default_model: Qwen/Qwen3-32B
+    embed_model: qwen3-embedding:0.6b
+    cold_start_toks: 0
+
+  # Optional dedicated embedding endpoint when `self_hosted_vllm` runs a single-model `vllm serve`
+  # process (uncomment and switch `defaults.embed_provider: self_hosted_embed` above):
+  # - id: self_hosted_embed
+  #   kind: local
+  #   backend: vllm
+  #   tos_class: open_permissive
+  #   enabled: true
+  #   base_url: http://127.0.0.1:8001/v1
+  #   api_key_env: VLLM_API_KEY
+  #   embed_model: qwen3-embedding:0.6b
+  #   cold_start_toks: 0
+
+  # Optional Tier 2 (Workstation Per-User Official CLI Delegation — blocked unless allow_user_cli_delegate: true in policy.yaml)
+  - id: claude_cli_delegate
+    kind: user_cli_delegate
+    tos_class: proprietary
+    enabled: false
+    cold_start_toks: 1800
+    command: ["claude", "-p", "--permission-mode", "acceptEdits", "--output-format", "json"]
+    stdin_prompt: true
+    output_format: claude_json
+
+  - id: codex_cli_delegate
+    kind: user_cli_delegate
+    tos_class: proprietary
+    enabled: false
+    cold_start_toks: 1400
+    command: ["codex", "exec", "--full-auto", "--ephemeral", "--json"]
+    stdin_prompt: false
+    output_format: codex_jsonl
+
+  - id: google_agy_delegate
+    kind: user_cli_delegate
+    tos_class: proprietary
+    enabled: false
+    cold_start_toks: 1200
+    command: ["agy", "--mode", "accept-edits", "--output-format", "json", "-p"]
+    stdin_prompt: false
+    output_format: agy_json
+
+  - id: cursor_cli_delegate
+    kind: user_cli_delegate
+    tos_class: proprietary
+    enabled: false
+    cold_start_toks: 1500
+    command: ["agent", "-p", "--allow", "Read", "--allow", "Edit", "--allow", "Write", "--allow", "Glob", "--allow", "Grep", "--output-format", "json"]
+    stdin_prompt: true
+    output_format: cursor_json
+
+  # Tier 2 (~$0.002 BYOK Burst Shield, role=shield): User's own OpenRouter or DeepSeek API key
+  - id: openrouter
+    kind: metered_api
+    byok: true
+    api_format: openai_compat
+    role: shield
+    tos_class: proprietary
+    enabled: true
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    default_model: deepseek/deepseek-chat
+    monthly_cap_usd: 0.0
+    cold_start_toks: 0
+
+  # Tier 3A (BYOK Frontier Architect — ChatGPT / OpenAI Platform API: OPENAI_API_KEY or CHATGPT_API_KEY)
+  - id: chatgpt_api
+    kind: metered_api
+    byok: true
+    api_format: openai_compat
+    role: architect
+    tos_class: proprietary
+    enabled: true
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    default_model: gpt-5
+    monthly_cap_usd: 0.0
+    cold_start_toks: 0
+
+  # Tier 3B (BYOK Frontier Architect — Native Anthropic Claude Messages API + Ephemeral Prompt Caching)
+  - id: anthropic_api
+    kind: metered_api
+    byok: true
+    api_format: anthropic_messages
+    role: architect
+    tos_class: proprietary
+    enabled: true
+    base_url: https://api.anthropic.com/v1
+    api_key_env: ANTHROPIC_API_KEY
+    default_model: claude-sonnet-4-20250514
+    monthly_cap_usd: 0.0
+    cold_start_toks: 0
+
+  # Tier 3C (BYOK Frontier Architect — Native Google Gemini REST API)
+  - id: google_gemini_api
+    kind: metered_api
+    byok: true
+    api_format: google_gemini
+    role: architect
+    tos_class: proprietary
+    enabled: true
+    base_url: https://generativelanguage.googleapis.com/v1beta
+    api_key_env: GEMINI_API_KEY
+    default_model: gemini-2.5-pro
+    monthly_cap_usd: 0.0
+    cold_start_toks: 0
+
+  # Tier 3D (BYOK Frontier Architect — xAI Grok Commercial API)
+  - id: xai_grok_api
+    kind: metered_api
+    byok: true
+    api_format: openai_compat
+    role: architect
+    tos_class: proprietary
+    enabled: true
+    base_url: https://api.x.ai/v1
+    api_key_env: XAI_API_KEY
+    default_model: grok-4
+    monthly_cap_usd: 0.0
+    cold_start_toks: 0
+
+  # Tier 3E (BYOK Remote VM Repository Agent — Official Cursor Cloud Agents REST API)
+  - id: cursor_cloud_api
+    kind: metered_api
+    byok: true
+    api_format: cursor_cloud_agents
+    role: architect
+    tos_class: proprietary
+    enabled: true
+    base_url: https://api.cursor.com
+    api_key_env: CURSOR_API_KEY
+    default_model: composer-2
+    monthly_cap_usd: 0.0
+    cold_start_toks: 0

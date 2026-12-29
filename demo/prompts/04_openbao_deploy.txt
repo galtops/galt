@@ -1,0 +1,9 @@
+Add OpenBao (`ghcr.io/openbao/openbao:2.1.0` — the open-source Vault-compatible secrets server) to this existing Tanka + Jsonnet Kubernetes workspace (`tasks-stack` namespace, strictly NO Helm charts and NO Kustomize overlays) and deploy it live onto the running cluster:
+
+1. Declarative Tanka + Jsonnet (`lib/vault.libsonnet` imported into `environments/default/main.jsonnet` with `_config::` parameters):
+   - Deploy a 1-replica `openbao` `Deployment` in namespace `tasks-stack` running `ghcr.io/openbao/openbao:2.1.0` in dev-server mode (`bao server -dev` with `BAO_DEV_LISTEN_ADDRESS=0.0.0.0:8200`, `BAO_DEV_ROOT_TOKEN_ID=galt-dev-vault-token`, `SKIP_SETCAP=true`, `HOME=/tmp`), hardened non-root container posture (`runAsNonRoot: true`, `runAsUser: 100`, `runAsGroup: 1000`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities: { drop: ['ALL'] }`), writable `emptyDir` volumes at `/openbao/file`, `/openbao/logs`, and `/tmp`, explicit CPU/memory requests & limits, and `/v1/sys/health?standbyok=true` liveness + readiness probes on port `8200`.
+   - Expose `Service/openbao` on port `8200` and deterministic `NodePort` `30200`.
+   - Format with `tk fmt environments lib` and keep all `tasks-db` and `tasks-api` resources intact.
+2. Live Deployment & KV-v2 Round-Trip Proof:
+   - Apply via `KUBECONFIG=$PWD/kubeconfig tk apply environments/default --auto-approve=always` and wait for `deployment/openbao` to reach `1/1 Available`.
+   - Verify `curl -fsS http://192.168.88.21:30200/v1/sys/health` returns `200`, write KV-v2 secret `http://192.168.88.21:30200/v1/secret/data/tasks-api` (`X-Vault-Token: galt-dev-vault-token`, `{"data":{"service_mode":"production","audit_trail":"enabled"}}`), read it back via `GET`, and call `run_verification` before finishing.

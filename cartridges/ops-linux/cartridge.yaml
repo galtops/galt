@@ -1,0 +1,93 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: ops-linux
+  version: 0.1.0
+  capability_tag: ops:linux
+  description: Hardened Linux administration, Bash automation, systemd service design, and bridge/nftables networking specialist.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 12288
+  preferred_local_models:
+    - qwen3.8:27b
+    - gpt-oss:20b
+    - qwen3.5:9b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+tools:
+  mcp_config: tools.mcp.json
+
+verification:
+  sandbox: none
+  commands:
+    - name: bash-syntax-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import os, subprocess, sys
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform"}
+          bash_scripts = []
+          service_units = []
+          timer_units = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip)
+              for f in sorted(files):
+                  p = os.path.relpath(os.path.join(root, f), ".")
+                  if not os.path.isfile(p):
+                      continue
+                  low = f.lower()
+                  if low.endswith((".sh", ".bash")):
+                      bash_scripts.append(p)
+                  elif low.endswith(".service"):
+                      service_units.append(p)
+                  elif low.endswith(".timer"):
+                      timer_units.append(p)
+                  elif "." not in f:
+                      try:
+                          with open(p, "rb") as fh:
+                              first = fh.readline(256)
+                          if first.startswith(b"#!") and b"bash" in first:
+                              bash_scripts.append(p)
+                      except OSError:
+                          pass
+          if not bash_scripts and not service_units and not timer_units:
+              sys.stderr.write("no *.sh/#!bash scripts or *.service/*.timer systemd units found\n")
+              sys.exit(1)
+          for s in bash_scripts:
+              rc = subprocess.call(["bash", "-n", s])
+              if rc != 0:
+                  sys.exit(rc)
+          def section_headers(unit_path):
+              with open(unit_path, "r", encoding="utf-8", errors="replace") as fh:
+                  return {line.strip() for line in fh if line.strip() and not line.lstrip().startswith(("#", ";")) and line.strip().startswith("[") and line.strip().endswith("]")}
+          for u in service_units:
+              hdrs = section_headers(u)
+              if "[Unit]" not in hdrs or "[Service]" not in hdrs:
+                  sys.stderr.write(f"invalid systemd service {u}: missing required [Unit] and [Service] section headers\n")
+                  sys.exit(1)
+          for u in timer_units:
+              hdrs = section_headers(u)
+              if "[Unit]" not in hdrs or "[Timer]" not in hdrs:
+                  sys.stderr.write(f"invalid systemd timer {u}: missing required [Unit] and [Timer] section headers\n")
+                  sys.exit(1)
+      required: true

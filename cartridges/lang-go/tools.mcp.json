@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "id": "companion_tools",
+      "transport": "streamable_http",
+      "url_env": "GALT_MCP_TOOLS_URL,GALTFORGE_MCP_URL,INSIGHTFORGE_MCP_URL",
+      "base_url_env": "GALT_MCP_TOOLS_BASE_URL,GALTFORGE_URL,GALTFORGE_BASE_URL,INSIGHTFORGE_URL,INSIGHTFORGE_BASE_URL",
+      "bearer_token_env": "GALT_MCP_TOOLS_API_KEY,GALTFORGE_API_KEY,INSIGHTFORGE_API_KEY",
+      "allowed_tools": [
+        "code_validate",
+        "tokenize"
+      ],
+      "timeout_seconds": 45,
+      "max_output_bytes": 65536
+    }
+  ]
+}

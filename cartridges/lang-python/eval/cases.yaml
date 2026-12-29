@@ -1,0 +1,137 @@
+version: 1
+cases:
+  - id: py-atomic-json-config-write
+    description: Persist UTF-8 JSON atomically via sibling NamedTemporaryFile + os.replace using pure stdlib typing.
+    max_turns: 12
+    prompt: >-
+      Implement save_json_atomic(target: Path, payload: dict[str, Any]) -> None
+      in atomic_json.py using only the Python 3.12+ standard library. Create
+      parent directories if missing, serialize payload with indent=2, sort_keys=True,
+      and a trailing newline into a temporary file inside target.parent, clean up
+      the temporary file if serialization fails so any existing target file stays
+      intact, and atomically swap into place with os.replace.
+    files:
+      atomic_json.py: |
+        from __future__ import annotations
+
+        from pathlib import Path
+        from typing import Any
+
+
+        def save_json_atomic(target: Path, payload: dict[str, Any]) -> None:
+            """Atomically write payload as sorted UTF-8 JSON to target."""
+            raise NotImplementedError("implement atomic JSON write")
+      test_atomic_json.py: |
+        from __future__ import annotations
+
+        import json
+        import tempfile
+        import unittest
+        from pathlib import Path
+
+        from atomic_json import save_json_atomic
+
+
+        class AtomicJsonTests(unittest.TestCase):
+            def test_creates_parent_and_writes_sorted_json(self) -> None:
+                with tempfile.TemporaryDirectory() as tmp:
+                    target = Path(tmp) / "nested" / "config.json"
+                    save_json_atomic(target, {"port": 8080, "host": "127.0.0.1"})
+                    raw = target.read_text(encoding="utf-8")
+                    self.assertTrue(raw.endswith("\n"))
+                    self.assertEqual(json.loads(raw), {"host": "127.0.0.1", "port": 8080})
+                    self.assertEqual(list(target.parent.iterdir()), [target])
+
+            def test_failed_serialization_preserves_existing_file_and_cleans_temp(self) -> None:
+                with tempfile.TemporaryDirectory() as tmp:
+                    target = Path(tmp) / "config.json"
+                    save_json_atomic(target, {"ok": True})
+                    before = target.read_text(encoding="utf-8")
+
+                    with self.assertRaises(TypeError):
+                        save_json_atomic(target, {"bad": {1, 2, 3}})  # sets are not JSON-serializable
+
+                    self.assertEqual(target.read_text(encoding="utf-8"), before)
+                    self.assertEqual(list(Path(tmp).iterdir()), [target])
+
+
+        if __name__ == "__main__":
+            unittest.main()
+
+  - id: py-bounded-subprocess-runner
+    description: Run argv subprocesses safely without shell=True using explicit timeouts and structured dataclass output.
+    max_turns: 12
+    prompt: >-
+      Implement CommandResult (a slots=True dataclass with returncode: int,
+      stdout: str, stderr: str, timed_out: bool) and run_argv_bounded(argv:
+      list[str], stdin_text: str = "", timeout_sec: float = 5.0) -> CommandResult
+      in safe_exec.py using pure Python stdlib. Reject empty argv or timeout_sec <= 0
+      with ValueError, never use shell=True, pipe stdin_text as UTF-8 text, and
+      catch subprocess.TimeoutExpired returning returncode=-1 and timed_out=True.
+    files:
+      safe_exec.py: |
+        from __future__ import annotations
+
+        from dataclasses import dataclass
+
+
+        @dataclass(slots=True)
+        class CommandResult:
+            returncode: int
+            stdout: str
+            stderr: str
+            timed_out: bool = False
+
+
+        def run_argv_bounded(
+            argv: list[str],
+            stdin_text: str = "",
+            timeout_sec: float = 5.0,
+        ) -> CommandResult:
+            raise NotImplementedError("implement bounded subprocess runner")
+      test_safe_exec.py: |
+        from __future__ import annotations
+
+        import sys
+        import unittest
+
+        from safe_exec import CommandResult, run_argv_bounded
+
+
+        class SafeExecTests(unittest.TestCase):
+            def test_validation_guards(self) -> None:
+                with self.assertRaises(ValueError):
+                    run_argv_bounded([])
+                with self.assertRaises(ValueError):
+                    run_argv_bounded([sys.executable, "-c", "pass"], timeout_sec=0)
+
+            def test_stdin_stdout_and_nonzero_exit(self) -> None:
+                res = run_argv_bounded(
+                    [sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read().upper())"],
+                    stdin_text="clean host\n",
+                    timeout_sec=3.0,
+                )
+                self.assertIsInstance(res, CommandResult)
+                self.assertEqual(res.returncode, 0)
+                self.assertFalse(res.timed_out)
+                self.assertEqual(res.stdout, "CLEAN HOST\n")
+
+                fail = run_argv_bounded(
+                    [sys.executable, "-c", "import sys; sys.stderr.write('boom'); sys.exit(7)"],
+                    timeout_sec=3.0,
+                )
+                self.assertEqual(fail.returncode, 7)
+                self.assertFalse(fail.timed_out)
+                self.assertIn("boom", fail.stderr)
+
+            def test_timeout_handling(self) -> None:
+                timed = run_argv_bounded(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    timeout_sec=0.1,
+                )
+                self.assertTrue(timed.timed_out)
+                self.assertEqual(timed.returncode, -1)
+
+
+        if __name__ == "__main__":
+            unittest.main()

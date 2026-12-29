@@ -1,0 +1,163 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: sec-vault
+  version: 0.1.0
+  capability_tag: sec:vault
+  description: OpenBao and HashiCorp Vault secrets management, HCL server config, KV-v2 API, and declarative Tanka/Kubernetes deployment specialist.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: vault-config-and-tanka-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import json, os, shutil, subprocess, sys
+          skip = {"vendor", ".git", ".vagrant", ".venv", ".cache", ".galt", "node_modules", ".terraform"}
+          forbidden = []
+          env_dirs = []
+          jsonnet_files = []
+          hcl_files = []
+          yaml_files = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  if fn in ("Chart.yaml", "kustomization.yaml", "kustomization.yml", "Kustomization"):
+                      forbidden.append(rel)
+                  elif fn.endswith((".jsonnet", ".libsonnet")):
+                      jsonnet_files.append(rel)
+                  elif fn.endswith(".hcl"):
+                      hcl_files.append(rel)
+                  elif fn.endswith((".yml", ".yaml")):
+                      yaml_files.append(rel)
+              if "main.jsonnet" in files:
+                  rel_root = os.path.relpath(root, ".").replace("\\", "/")
+                  if "environments" in rel_root.split("/")[:3]:
+                      env_dirs.append(rel_root)
+          if forbidden:
+              sys.stderr.write(f"sec-vault forbids Helm/Kustomize artifacts (use Tanka + Jsonnet): {sorted(forbidden)}\n")
+              sys.exit(1)
+          for hp in hcl_files:
+              src = open(hp, "r", encoding="utf-8", errors="replace").read()
+              depth = 0
+              in_str = False
+              esc = False
+              for ch in src:
+                  if esc:
+                      esc = False
+                      continue
+                  if ch == "\\" and in_str:
+                      esc = True
+                      continue
+                  if ch == '"':
+                      in_str = not in_str
+                  elif not in_str:
+                      if ch == "{":
+                          depth += 1
+                      elif ch == "}":
+                          depth -= 1
+                          if depth < 0:
+                              sys.stderr.write(f"unbalanced closing brace in HCL file {hp}\n")
+                              sys.exit(1)
+              if in_str or depth != 0:
+                  sys.stderr.write(f"unbalanced quotes or braces in HCL file {hp} (in_str={in_str}, brace_depth={depth})\n")
+                  sys.exit(1)
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+          if yaml is not None:
+              for yp in yaml_files:
+                  with open(yp, "r", encoding="utf-8", errors="replace") as fh:
+                      try:
+                          list(yaml.safe_load_all(fh))
+                      except Exception as exc:
+                          sys.stderr.write(f"YAML syntax error in {yp}: {exc}\n")
+                          sys.exit(1)
+          if os.path.isfile("mise.toml"):
+              try:
+                  import tomllib
+                  with open("mise.toml", "rb") as fh:
+                      tomllib.load(fh)
+              except ImportError:
+                  pass
+              except Exception as exc:
+                  sys.stderr.write(f"TOML syntax error in mise.toml: {exc}\n")
+                  sys.exit(1)
+          if env_dirs:
+              for ed in sorted(env_dirs):
+                  proc = subprocess.run(["tk", "eval", ed], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                  if proc.returncode != 0:
+                      sys.stderr.write(f"tk eval {ed} failed:\n{proc.stdout}\n")
+                      sys.exit(proc.returncode)
+          if jsonnet_files:
+              import difflib, tempfile
+              tk_bin = shutil.which("tk") or os.path.expanduser("~/.local/bin/tk")
+              jfmt_bin = shutil.which("jsonnetfmt")
+              use_tk = os.path.isfile(tk_bin) and os.access(tk_bin, os.X_OK)
+              if use_tk or jfmt_bin:
+                  for fp in jsonnet_files:
+                      orig = open(fp, "r", encoding="utf-8", errors="replace").read()
+                      if use_tk:
+                          chk = subprocess.run([tk_bin, "fmt", "--test", fp], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                          if chk.returncode == 0:
+                              continue
+                          with tempfile.NamedTemporaryFile("w+", suffix=".jsonnet", delete=True) as tf:
+                              tf.write(orig)
+                              tf.flush()
+                              proc = subprocess.run([tk_bin, "fmt", tf.name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                              if proc.returncode != 0:
+                                  sys.stderr.write(f"jsonnetfmt syntax error in {fp}:\n{proc.stderr}\n")
+                                  sys.exit(proc.returncode)
+                              tf.seek(0)
+                              expected = tf.read()
+                      else:
+                          proc = subprocess.run([jfmt_bin, fp], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                          if proc.returncode != 0:
+                              sys.stderr.write(f"jsonnetfmt syntax error in {fp}:\n{proc.stderr}\n")
+                              sys.exit(proc.returncode)
+                          expected = proc.stdout
+                          if expected == orig:
+                              continue
+                      diff = "".join(difflib.unified_diff(
+                          orig.splitlines(keepends=True),
+                          expected.splitlines(keepends=True),
+                          fromfile=f"a/{fp}",
+                          tofile=f"b/{fp} (expected jsonnetfmt)",
+                      ))
+                      sys.stderr.write(f"jsonnetfmt mismatch in {fp}:\n{diff}\n")
+                      sys.exit(2)
+          if not hcl_files and not jsonnet_files and not yaml_files:
+              sys.stderr.write("no Vault/OpenBao HCL, Jsonnet, or YAML manifests found in workspace\n")
+              sys.exit(1)
+      required: true

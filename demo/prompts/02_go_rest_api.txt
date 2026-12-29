@@ -1,0 +1,19 @@
+Stacking onto this existing Kubernetes cluster workspace, build a production-grade Go REST API in `./api` (with its own `./api/go.mod`) backed by PostgreSQL (designed to run on Kubernetes against a CloudNativePG-managed PostgreSQL cluster):
+
+Requirements:
+1. Idiomatic Go Architecture:
+   - Standard library `net/http` (`http.NewServeMux` Go 1.22+ method/path routing), explicit `context.Context` propagation on all DB and HTTP calls, `%w` error wrapping, structured JSON responses, graceful `SIGINT`/`SIGTERM` shutdown, and `CGO_ENABLED=0` static Linux compilation (`pgx/v5/stdlib`).
+2. CloudNativePG-Compatible Configuration:
+   - Read `DATABASE_URL` (or fallback `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`) and `LISTEN_ADDR` (default `:8080`) from environment variables.
+   - Run an idempotent startup schema migration with bounded retry/backoff while Postgres comes online:
+     `CREATE TABLE IF NOT EXISTS tasks (id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());`
+3. REST Endpoints:
+   - `GET /healthz` -> `200 OK` `{"status":"ok"}`
+   - `GET /readyz` -> pings Postgres with a 2s context timeout (`200 OK` `{"status":"ready"}` or `503 Service Unavailable`)
+   - `POST /api/v1/tasks` -> accepts `{"title":"...","status":"..."}` (validates non-empty `title` and valid `status`), inserts into PostgreSQL, and returns `201 Created` JSON task
+   - `GET /api/v1/tasks` -> returns `200 OK` JSON array of tasks ordered by `id DESC`
+   - `GET /api/v1/tasks/{id}` -> returns `200 OK` JSON task or `404 Not Found`
+4. Verification & Packaging:
+   - Write comprehensive unit and HTTP handler tests (`api/...`) against a clean store interface so `gofmt`, `go vet ./...`, and `go test -race ./...` pass deterministically offline without needing a host Postgres daemon.
+   - Create a hardened multi-stage `api/Dockerfile` building a static `CGO_ENABLED=0` Linux binary and running as non-root `65532:65532`.
+   - Extend root `mise.toml` (preserving all `cluster:*` tasks!) with `"api:test"` and `"api:build"`, run `mise run api:test` and `mise run api:build`, and call `run_verification` before finishing.

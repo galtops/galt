@@ -1,0 +1,33 @@
+[tools]
+go = "1.27.0"
+
+[tasks.build]
+description = "Compile reproducible zero-CGO Go packages and output local ./bin/galt binary"
+run = [
+  "CGO_ENABLED=0 go build -trimpath ./...",
+  "mkdir -p ./bin && CGO_ENABLED=0 go build -trimpath -o ./bin/galt ./cmd/galt",
+]
+
+[tasks.vet]
+description = "Run go vet static analysis"
+run = "CGO_ENABLED=0 go vet ./..."
+
+[tasks.test]
+description = "Run Go test suite in both zero-CGO mode and race-detector mode"
+run = [
+  "CGO_ENABLED=0 go test ./...",
+  "CGO_ENABLED=1 go test -race ./...",
+]
+
+[tasks.verify]
+description = "Run mandatory milestone deterministic verification gate"
+run = [
+  "CGO_ENABLED=0 go build ./...",
+  "CGO_ENABLED=0 go vet ./...",
+  "CGO_ENABLED=0 go test ./...",
+  "CGO_ENABLED=1 go test -race ./...",
+]
+
+[tasks.e2e-oss]
+description = "Run clean-host Dockerized third-party OSS agent (OpenCode MIT) E2E validation against InsightForge + galt mcp serve"
+run = "./hack/oss-agent-e2e/run_e2e.sh"

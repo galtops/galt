@@ -1,0 +1,27 @@
+# Compiled binaries
+/galt
+/bin/
+
+# Local runtime artifacts & SQLite databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Secrets & local overrides
+.env
+.env.*
+providers.local.yaml
+
+# Editor swap / undo files
+*.swp
+*.swo
+*.un~
+*~
+
+# Python bytecode & local build/export artifacts
+__pycache__/
+*.py[cod]
+/dist/
+/exports/

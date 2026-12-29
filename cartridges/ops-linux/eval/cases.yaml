@@ -1,0 +1,146 @@
+version: 1
+cases:
+  - id: bash-atomic-kv-config-render
+    description: Harden a Bash config renderer with set -euo pipefail, mktemp -d + EXIT trap cleanup, and atomic mv replacement.
+    max_turns: 12
+    prompt: >-
+      Fix render_env.sh so that it uses `set -euo pipefail`, creates a scratch
+      directory via `mktemp -d`, registers a `trap cleanup EXIT` handler that
+      removes the scratch directory on both success and error exits, validates
+      that `<output_path>`, `<service_name>`, and `<listen_port>` (1..65535) are
+      provided, stages `SERVICE_NAME=<service_name>` and `LISTEN_PORT=<listen_port>`
+      inside the scratch directory, and atomically moves the staged file to
+      `<output_path>`.
+    files:
+      render_env.sh: |
+        #!/usr/bin/env bash
+        # Broken starter script: no strict mode, no validation, leaves /tmp clutter.
+        OUT="$1"
+        SVC="$2"
+        PORT="$3"
+        echo "UNDEFINED_BROKEN_OUTPUT" > "$OUT"
+      test.sh: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        TEST_ROOT="$(mktemp -d)"
+        cleanup() { rm -rf "${TEST_ROOT}"; }
+        trap cleanup EXIT
+
+        SCRATCH_TMP="${TEST_ROOT}/tmpdir"
+        mkdir -p "${SCRATCH_TMP}"
+
+        grep -Eq 'set -[a-z]*e[a-z]*u[a-z]*o pipefail|set -euo pipefail' render_env.sh
+        grep -Eq 'trap .* EXIT' render_env.sh
+
+        TARGET="${TEST_ROOT}/service.env"
+        TMPDIR="${SCRATCH_TMP}" bash ./render_env.sh "${TARGET}" "galt-api" "9091"
+
+        grep -Fxq "SERVICE_NAME=galt-api" "${TARGET}"
+        grep -Fxq "LISTEN_PORT=9091" "${TARGET}"
+
+        # Scratch TMPDIR must contain zero leftover mktemp artifacts after exit.
+        if [ -n "$(ls -A "${SCRATCH_TMP}")" ]; then
+          echo "leftover temp files after success: $(ls -A "${SCRATCH_TMP}")" >&2
+          exit 1
+        fi
+
+        # Invalid port must exit non-zero without corrupting existing TARGET or leaking temp dirs.
+        if TMPDIR="${SCRATCH_TMP}" bash ./render_env.sh "${TARGET}" "galt-api" "99999" 2>/dev/null; then
+          echo "expected failure for out-of-range port 99999" >&2
+          exit 1
+        fi
+        grep -Fxq "LISTEN_PORT=9091" "${TARGET}"
+        if [ -n "$(ls -A "${SCRATCH_TMP}")" ]; then
+          echo "leftover temp files after failure: $(ls -A "${SCRATCH_TMP}")" >&2
+          exit 1
+        fi
+    verification:
+      commands:
+        - name: bash-syntax-script
+          cmd: ["bash", "-n", "render_env.sh"]
+          required: true
+        - name: bash-syntax-test
+          cmd: ["bash", "-n", "test.sh"]
+          required: true
+        - name: bash-selftest
+          cmd: ["bash", "test.sh"]
+          required: true
+
+  - id: bash-bridge-cidr-validator
+    description: Validate Linux bridge CIDR environment definitions defensively in pure Bash without mutating host interfaces.
+    max_turns: 12
+    prompt: >-
+      Implement validate_bridge_cfg.sh using defensive Bash (`set -euo pipefail`
+      and `trap` cleanup for any temporary files). It accepts one path to a
+      KEY=VALUE file containing BRIDGE_IFACE, BRIDGE_CIDR, and GATEWAY_IP, and
+      must exit 0 printing `OK <BRIDGE_IFACE> <BRIDGE_CIDR>` only when all three
+      keys are non-empty, BRIDGE_CIDR has valid IPv4 octets (0..255) with a
+      prefix length in 8..30, and GATEWAY_IP has valid IPv4 octets (0..255);
+      otherwise print an error to stderr and exit non-zero.
+    files:
+      validate_bridge_cfg.sh: |
+        #!/usr/bin/env bash
+        exit 1
+      test.sh: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        WORK="$(mktemp -d)"
+        cleanup() { rm -rf "${WORK}"; }
+        trap cleanup EXIT
+
+        grep -Eq 'set -[a-z]*e[a-z]*u[a-z]*o pipefail|set -euo pipefail' validate_bridge_cfg.sh
+
+        cat > "${WORK}/valid.conf" <<'EOF'
+        # Isolated workstation bridge config
+        BRIDGE_IFACE=br0
+        BRIDGE_CIDR=10.20.30.0/22
+        GATEWAY_IP=10.20.30.1
+        EOF
+
+        OUT="$(bash ./validate_bridge_cfg.sh "${WORK}/valid.conf")"
+        if [ "${OUT}" != "OK br0 10.20.30.0/22" ]; then
+          echo "unexpected valid output: ${OUT}" >&2
+          exit 1
+        fi
+
+        cat > "${WORK}/bad_prefix.conf" <<'EOF'
+        BRIDGE_IFACE=br0
+        BRIDGE_CIDR=10.20.30.0/33
+        GATEWAY_IP=10.20.30.1
+        EOF
+        if bash ./validate_bridge_cfg.sh "${WORK}/bad_prefix.conf" >/dev/null 2>&1; then
+          echo "expected failure for /33 prefix" >&2
+          exit 1
+        fi
+
+        cat > "${WORK}/bad_octet.conf" <<'EOF'
+        BRIDGE_IFACE=br0
+        BRIDGE_CIDR=10.20.30.0/22
+        GATEWAY_IP=172.16.999.1
+        EOF
+        if bash ./validate_bridge_cfg.sh "${WORK}/bad_octet.conf" >/dev/null 2>&1; then
+          echo "expected failure for 999 octet" >&2
+          exit 1
+        fi
+
+        cat > "${WORK}/missing_key.conf" <<'EOF'
+        BRIDGE_IFACE=br0
+        BRIDGE_CIDR=10.20.30.0/22
+        EOF
+        if bash ./validate_bridge_cfg.sh "${WORK}/missing_key.conf" >/dev/null 2>&1; then
+          echo "expected failure when GATEWAY_IP is missing" >&2
+          exit 1
+        fi
+    verification:
+      commands:
+        - name: bash-syntax-script
+          cmd: ["bash", "-n", "validate_bridge_cfg.sh"]
+          required: true
+        - name: bash-syntax-test
+          cmd: ["bash", "-n", "test.sh"]
+          required: true
+        - name: bash-selftest
+          cmd: ["bash", "test.sh"]
+          required: true

@@ -1,0 +1,82 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: arch-diagrams
+  version: 0.1.0
+  capability_tag: arch:diagrams
+  description: Deterministic engineering diagramming specialist (API sequence diagrams, VPC/Kubernetes/HAProxy network topologies, microservice DAGs, and database ERDs in Mermaid, D2, and Graphviz).
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 12288
+  preferred_local_models:
+    - qwen3.8:27b
+    - gpt-oss:20b
+    - qwen3.5:9b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: diagram-artifacts-validate
+      cmd:
+        - python3
+        - -c
+        - |
+          import os, sys, xml.etree.ElementTree as ET
+          skip = {".git", ".venv", ".vagrant", "node_modules", "vendor", ".terraform"}
+          svgs, pngs, dsls = [], [], []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip)
+              for f in sorted(files):
+                  p = os.path.relpath(os.path.join(root, f), ".")
+                  low = f.lower()
+                  if low.endswith(".svg"):
+                      svgs.append(p)
+                  elif low.endswith(".png"):
+                      pngs.append(p)
+                  elif low.endswith((".mmd", ".mermaid", ".d2", ".dot", ".gv")):
+                      dsls.append(p)
+          if not svgs and not pngs and not dsls:
+              sys.stderr.write("no diagram artifacts (.svg, .png, .mmd, .d2, or .dot) found in workspace\n")
+              sys.exit(1)
+          for sf in svgs:
+              try:
+                  tree = ET.parse(sf)
+                  tag = tree.getroot().tag
+              except Exception as exc:
+                  sys.stderr.write(f"invalid SVG XML in {sf}: {exc}\n")
+                  sys.exit(1)
+              if not (tag == "svg" or tag.endswith("}svg")):
+                  sys.stderr.write(f"invalid SVG root element {tag!r} in {sf}\n")
+                  sys.exit(1)
+          for pf in pngs:
+              with open(pf, "rb") as fh:
+                  data = fh.read(128)
+              size = os.path.getsize(pf)
+              if size <= 64 or data[:8] != b"\x89PNG\r\n\x1a\n":
+                  sys.stderr.write(f"invalid PNG file {pf} (size={size} bytes)\n")
+                  sys.exit(1)
+          for df in dsls:
+              if os.path.getsize(df) == 0:
+                  sys.stderr.write(f"empty diagram DSL file {df}\n")
+                  sys.exit(1)
+      required: true

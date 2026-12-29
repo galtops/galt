@@ -1,0 +1,41 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: ops-mise
+  version: 0.1.0
+  capability_tag: ops:mise
+  description: Polyglot toolchain pinning and clean-host monorepo task automation specialist for mise (mise.toml).
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 8192
+  preferred_local_models:
+    - qwen3.5:9b
+    - gpt-oss:20b
+    - qwen3.8:27b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: mise-tasks-validate
+      cmd: ["sh", "-c", "MISE_TRUSTED_CONFIG_PATHS=\"${PWD}\" mise tasks ls"]
+      required: true

@@ -1,0 +1,168 @@
+# Copy to ~/.config/galt/providers.yaml and adjust local endpoints/flags as needed.
+version: 1
+
+defaults:
+  primary_local: ollama_local
+  embed_provider: ollama_local
+  embed_model: nomic-embed-text
+  embed_dim: 768
+
+providers:
+  # Standard Open-Source Local Backends (Zero Vendor Lock-In):
+  # Set `backend:` to "ollama", "vllm", "llama_cpp", "sglang", "lmstudio", "localai",
+  # "litellm", "openai_compat", or "galtforge" (auto-detected when omitted).
+  # Standard OSS backends use /v1/{chat/completions,embeddings,models} plus Galt's
+  # built-in pure-Go BPE tokenizer and zero-CGO diagram compiler; optional backend
+  # endpoints (e.g. `capabilities: { images: true }` on LocalAI/LiteLLM) can be
+  # enabled per provider. Run `galt providers capabilities` to inspect the feature matrix.
+  - id: ollama_local
+    kind: local
+    backend: ollama
+    tos_class: open_permissive
+    enabled: true
+    base_url: http://localhost:11434/v1
+    default_model: qwen3.5:9b
+    embed_model: nomic-embed-text
+    cold_start_toks: 0
+
+  # Optional vLLM / llama.cpp / SGLang / LocalAI examples:
+  # - id: vllm_local
+  #   kind: local
+  #   backend: vllm
+  #   tos_class: open_permissive
+  #   enabled: false
+  #   base_url: http://localhost:8000/v1
+  #   default_model: Qwen/Qwen2.5-Coder-14B-Instruct
+  #
+  # - id: llama_cpp_local
+  #   kind: local
+  #   backend: llama_cpp   # Enables native GET/POST /lora-adapters Cartridge hot-swap
+  #   tos_class: open_permissive
+  #   enabled: false
+  #   base_url: http://localhost:8080/v1
+  #   default_model: qwen3.5-9b
+
+  # Optional GaltForge Companion Platform (100% Full Feature Companion:
+  # /v1/tokenize, /v1/vision/digest, /v1/images/generations ComfyUI, /v1/diagrams/render,
+  # /v1/runtime/capacity, and dual-GPU auto-leasing).
+  # NOTE: Set `base_url` to your self-hosted GaltForge endpoint; when switching
+  # `defaults.embed_provider: galtforge_local`, also update `defaults.embed_model`
+  # and `defaults.embed_dim` above to match your configured embedding model.
+  - id: galtforge_local
+    kind: local
+    backend: galtforge
+    tos_class: open_permissive
+    enabled: false
+    base_url: https://galtforge.example.com/v1
+    api_key_env: GALTFORGE_API_KEY
+    default_model: qwen3.8:27b
+    dual_gpu_models:
+      - qwen3.6:35b
+      - qwen3.8:27b-q5
+      - gemma4:26b
+    embed_model: qwen3-embedding:0.6b
+    cold_start_toks: 0
+    raw_prefix_header: X-GaltForge-Raw
+
+  - id: google_agy
+    kind: subscription_cli
+    tos_class: proprietary
+    enabled: true
+    cold_start_toks: 1200
+    command: ["agy", "--mode", "accept-edits", "--output-format", "json", "-p"]
+    stdin_prompt: false
+    output_format: agy_json
+
+  - id: cursor_agent
+    kind: subscription_cli
+    tos_class: proprietary
+    enabled: true
+    cold_start_toks: 1500
+    command: ["agent", "-p", "--allow", "Read", "--allow", "Edit", "--allow", "Write", "--allow", "Glob", "--allow", "Grep", "--output-format", "json"]
+    stdin_prompt: true
+    output_format: cursor_json
+
+  - id: claude_cli
+    kind: subscription_cli
+    tos_class: proprietary
+    enabled: true
+    # expires_at: "2027-01-02T23:59:59Z"
+    cold_start_toks: 1800
+    command: ["claude", "-p", "--permission-mode", "acceptEdits", "--output-format", "json"]
+    stdin_prompt: true
+    output_format: claude_json
+
+  # Personal / Pilot / PoC ChatGPT Plus/Pro/Team Subscription CLI (`codex login`)
+  - id: chatgpt_cli
+    kind: subscription_cli
+    tos_class: proprietary
+    enabled: false
+    cold_start_toks: 1400
+    command: ["codex", "exec", "--full-auto", "--ephemeral", "--json"]
+    stdin_prompt: false
+    output_format: codex_jsonl
+
+  - id: openrouter
+    kind: metered_api
+    api_format: openai_compat
+    role: shield
+    tos_class: proprietary
+    enabled: false
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    default_model: deepseek/deepseek-chat
+    monthly_cap_usd: 0.0
+    input_cost_per_1m_usd: 0.55
+    output_cost_per_1m_usd: 2.19
+    cold_start_toks: 0
+
+  # Optional Commercial BYOK ("Bring Your Own Key") Frontier APIs
+  # (set commercial_mode: true in policy.yaml for SaaS/product deployments;
+  # see configs/providers.commercial.example.yaml):
+  - id: chatgpt_api
+    kind: metered_api
+    byok: true
+    api_format: openai_compat
+    role: architect
+    tos_class: proprietary
+    enabled: false
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    default_model: gpt-5
+    monthly_cap_usd: 0.0
+
+  - id: anthropic_api
+    kind: metered_api
+    byok: true
+    api_format: anthropic_messages
+    role: architect
+    tos_class: proprietary
+    enabled: false
+    base_url: https://api.anthropic.com/v1
+    api_key_env: ANTHROPIC_API_KEY
+    default_model: claude-sonnet-4-20250514
+    monthly_cap_usd: 0.0
+
+  - id: google_gemini_api
+    kind: metered_api
+    byok: true
+    api_format: google_gemini
+    role: architect
+    tos_class: proprietary
+    enabled: false
+    base_url: https://generativelanguage.googleapis.com/v1beta
+    api_key_env: GEMINI_API_KEY
+    default_model: gemini-2.5-pro
+    monthly_cap_usd: 0.0
+
+  - id: cursor_cloud_api
+    kind: metered_api
+    byok: true
+    api_format: cursor_cloud_agents
+    role: architect
+    tos_class: proprietary
+    enabled: false
+    base_url: https://api.cursor.com
+    api_key_env: CURSOR_API_KEY
+    default_model: composer-2
+    monthly_cap_usd: 0.0

@@ -1,0 +1,14 @@
+Stacking onto this existing workspace (live Kubernetes cluster via `./kubeconfig` and Go REST API in `./api`), use Grafana Tanka and Jsonnet (`tk`, `jb` — strictly NO Helm charts and NO Kustomize overlays) to deploy CloudNativePG, an HA PostgreSQL cluster, and `tasks-api` with repeatable `mise` automation:
+
+Requirements:
+1. Declarative Tanka + Jsonnet (`jsonnetfile.json`, `environments/default/spec.json`, `environments/default/main.jsonnet`, and reusable `lib/*.libsonnet` with hidden `_config::` mixins):
+   - Target namespace `tasks-stack` and point `spec.json` at the cluster API endpoint from `./kubeconfig`.
+   - Ensure dynamic PV provisioning works on bare `kubeadm` (install `local-path-provisioner` / `StorageClass` `local-path`).
+   - Define a CloudNativePG `postgresql.cnpg.io/v1` `Cluster` named `tasks-db` (`instances: 2` primary + replica HA, `1Gi` storage, `initdb` database `tasks` owned by `tasks`, with control-plane tolerations/anti-affinity so both instances schedule across the 3-node cluster).
+   - Define `tasks-api` `Deployment` (2 replicas, hardened non-root `65532:65532`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities: { drop: ['ALL'] }`, explicit CPU/memory requests & limits, `/healthz` & `/readyz` probes, and `DATABASE_URL` from `Secret/tasks-db-app` key `uri`), `PodDisruptionBudget`, and `Service` on `NodePort 30080`.
+   - Pass `tk eval environments/default` and `tk fmt --test` with zero `Chart.yaml` or `kustomization.yaml` files anywhere.
+2. Repeatable Automation (`deploy-app.yml` + `mise.toml` tasks `"app:image"`, `"app:deploy"`, `"app:verify"`, `"stack:converge"` preserving `cluster:*` and `api:*`):
+   - Build `tasks-api:v1.0.0` locally (`become: false` on `localhost`), save the image tarball, and import into `containerd` (`ctr -n k8s.io images import`) across all `k8s_cluster` nodes (`imagePullPolicy: IfNotPresent`).
+   - Apply the upstream CloudNativePG v1.25.0 operator manifest (`kubectl --kubeconfig ./kubeconfig apply --server-side -f ...`), wait for CRDs + webhook readiness, and converge Tanka via `KUBECONFIG=$PWD/kubeconfig tk apply environments/default --auto-approve=always`.
+3. Live Convergence & Persistence Proof:
+   - Execute `mise run stack:converge` right now, fixing any runtime errors until `tasks-db` reaches `2/2 Cluster in healthy state`, `tasks-api` reaches `2/2 Running`, and `POST` + `GET http://192.168.88.21:30080/api/v1/tasks` persists tasks into PostgreSQL, then call `run_verification`.

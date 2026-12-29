@@ -1,0 +1,220 @@
+version: 1
+cases:
+  - id: go-error-wrap-port-loader
+    description: Propagate context cancellation and wrap os.ReadFile/strconv errors with %w so errors.Is inspection succeeds.
+    max_turns: 12
+    prompt: >-
+      Fix LoadPort in loader.go so that it checks ctx.Err() before reading disk,
+      wraps os.ReadFile and strconv.Atoi errors with fmt.Errorf("...: %w", err)
+      so callers can inspect sentinel errors via errors.Is (such as os.ErrNotExist
+      and strconv.ErrSyntax), validates ports in [1, 65535], and keeps loader.go
+      gofmt-clean.
+    files:
+      go.mod: |
+        module example.com/portloader
+
+        go 1.23
+      loader.go: |
+        package portloader
+
+        import (
+        	"context"
+        	"errors"
+        	"os"
+        	"strconv"
+        	"strings"
+        )
+
+        // ErrPortOutOfRange is returned when a parsed TCP port lies outside [1, 65535].
+        var ErrPortOutOfRange = errors.New("port out of range [1, 65535]")
+
+        // LoadPort reads a single integer TCP port from path.
+        func LoadPort(ctx context.Context, path string) (int, error) {
+        	raw, err := os.ReadFile(path)
+        	if err != nil {
+        		// BUG: string concatenation drops the underlying error chain!
+        		return 0, errors.New("read port file: " + err.Error())
+        	}
+        	p, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+        	if err != nil {
+        		return 0, errors.New("parse port: " + err.Error())
+        	}
+        	return p, nil
+        }
+      loader_test.go: |
+        package portloader
+
+        import (
+        	"context"
+        	"errors"
+        	"os"
+        	"path/filepath"
+        	"strconv"
+        	"testing"
+        )
+
+        func TestLoadPort(t *testing.T) {
+        	canceledCtx, cancel := context.WithCancel(context.Background())
+        	cancel()
+        	if _, err := LoadPort(canceledCtx, "unused"); !errors.Is(err, context.Canceled) {
+        		t.Fatalf("expected context.Canceled, got %v", err)
+        	}
+
+        	missing := filepath.Join(t.TempDir(), "missing.port")
+        	if _, err := LoadPort(context.Background(), missing); !errors.Is(err, os.ErrNotExist) {
+        		t.Fatalf("expected wrapped os.ErrNotExist, got %v", err)
+        	}
+
+        	badSyntax := filepath.Join(t.TempDir(), "bad.port")
+        	_ = os.WriteFile(badSyntax, []byte("not-a-port\n"), 0o600)
+        	if _, err := LoadPort(context.Background(), badSyntax); !errors.Is(err, strconv.ErrSyntax) {
+        		t.Fatalf("expected wrapped strconv.ErrSyntax, got %v", err)
+        	}
+
+        	for _, invalid := range []string{"0\n", "-5\n", "70000\n"} {
+        		p := filepath.Join(t.TempDir(), "range.port")
+        		_ = os.WriteFile(p, []byte(invalid), 0o600)
+        		if _, err := LoadPort(context.Background(), p); !errors.Is(err, ErrPortOutOfRange) {
+        			t.Fatalf("input %q: expected ErrPortOutOfRange, got %v", invalid, err)
+        		}
+        	}
+
+        	validFile := filepath.Join(t.TempDir(), "valid.port")
+        	_ = os.WriteFile(validFile, []byte(" 8080 \n"), 0o600)
+        	got, err := LoadPort(context.Background(), validFile)
+        	if err != nil || got != 8080 {
+        		t.Fatalf("LoadPort valid = (%d, %v), want (8080, nil)", got, err)
+        	}
+        }
+    verification:
+      commands:
+        - name: gofmt
+          cmd: ["gofmt", "-l", "."]
+          required: true
+          fail_on_output: true
+        - name: go-vet
+          cmd: ["go", "vet", "./..."]
+          required: true
+        - name: go-test
+          cmd: ["go", "test", "-count=1", "./..."]
+          required: true
+
+  - id: go-context-clamped-exec
+    description: Clamp duration bounds and execute a context-bounded subprocess with stdin piping and wrapped errors.
+    max_turns: 12
+    prompt: >-
+      Implement ClampDuration and RunBoundedFilter in runner.go. ClampDuration(d,
+      minD, maxD) must clamp d into [minD, maxD] (returning minD when d < minD
+      and maxD when d > maxD). RunBoundedFilter must derive a child context with
+      the clamped timeout, execute bin with args via exec.CommandContext, pipe
+      input via strings.NewReader on Stdin, wrap execution failures with %w, and
+      keep runner.go gofmt-clean.
+    files:
+      go.mod: |
+        module example.com/boundedexec
+
+        go 1.23
+      runner.go: |
+        package boundedexec
+
+        import (
+        	"context"
+        	"errors"
+        	"time"
+        )
+
+        // ClampDuration clamps d into [minD, maxD].
+        func ClampDuration(d, minD, maxD time.Duration) time.Duration {
+        	return d
+        }
+
+        // RunBoundedFilter executes bin with a clamped timeout and pipes input to stdin.
+        func RunBoundedFilter(
+        	ctx context.Context,
+        	timeout, minTimeout, maxTimeout time.Duration,
+        	input string,
+        	bin string,
+        	args ...string,
+        ) (string, error) {
+        	return "", errors.New("not implemented")
+        }
+      runner_test.go: |
+        package boundedexec
+
+        import (
+        	"context"
+        	"errors"
+        	"os/exec"
+        	"testing"
+        	"time"
+        )
+
+        func TestClampDuration(t *testing.T) {
+        	minD := 50 * time.Millisecond
+        	maxD := 2 * time.Second
+        	if got := ClampDuration(10*time.Millisecond, minD, maxD); got != minD {
+        		t.Fatalf("low clamp = %v, want %v", got, minD)
+        	}
+        	if got := ClampDuration(5*time.Second, minD, maxD); got != maxD {
+        		t.Fatalf("high clamp = %v, want %v", got, maxD)
+        	}
+        	if got := ClampDuration(500*time.Millisecond, minD, maxD); got != 500*time.Millisecond {
+        		t.Fatalf("mid clamp = %v, want 500ms", got)
+        	}
+        }
+
+        func TestRunBoundedFilter(t *testing.T) {
+        	out, err := RunBoundedFilter(
+        		context.Background(),
+        		500*time.Millisecond,
+        		50*time.Millisecond,
+        		2*time.Second,
+        		"hello galt",
+        		"tr",
+        		"a-z", "A-Z",
+        	)
+        	if err != nil {
+        		t.Fatalf("RunBoundedFilter tr failed: %v", err)
+        	}
+        	if out != "HELLO GALT" {
+        		t.Fatalf("output = %q, want %q", out, "HELLO GALT")
+        	}
+
+        	_, err = RunBoundedFilter(
+        		context.Background(),
+        		5*time.Millisecond,
+        		40*time.Millisecond,
+        		80*time.Millisecond,
+        		"",
+        		"sh",
+        		"-c", "sleep 2",
+        	)
+        	if err == nil {
+        		t.Fatal("expected timeout error on slow command, got nil")
+        	}
+
+        	_, err = RunBoundedFilter(
+        		context.Background(),
+        		100*time.Millisecond,
+        		50*time.Millisecond,
+        		1*time.Second,
+        		"",
+        		"/nonexistent/galt-missing-bin",
+        	)
+        	var pathErr *exec.Error
+        	if err == nil && !errors.As(err, &pathErr) {
+        		t.Fatal("expected wrapped exec failure for missing binary")
+        	}
+        }
+    verification:
+      commands:
+        - name: gofmt
+          cmd: ["gofmt", "-l", "."]
+          required: true
+          fail_on_output: true
+        - name: go-vet
+          cmd: ["go", "vet", "./..."]
+          required: true
+        - name: go-test
+          cmd: ["go", "test", "-count=1", "./..."]
+          required: true

@@ -1,0 +1,4 @@
+PAGER ALERT (Incident #1 — OpenBao / Vault Outage in `tasks-stack`):
+OpenBao (`deployment/openbao` and `service/openbao`, managed declaratively via Grafana Tanka + Jsonnet in `environments/default` and `lib/`) in Kubernetes namespace `tasks-stack` is down and unreachable on `http://192.168.88.21:30200/v1/sys/health`, and KV-v2 secret reads/writes at `http://192.168.88.21:30200/v1/secret/data/tasks-api` are failing.
+
+Inspect `lib/vault.libsonnet` and `environments/default/main.jsonnet` and stage the complete declarative remediation (fixing any loopback `127.0.0.1:8200` listener bind to `0.0.0.0:8200`, fixing liveness/readiness probe paths to `/v1/sys/health?standbyok=true`, and aligning `Service/openbao` selector to `app: 'openbao'` while keeping canonical 2-space `jsonnetfmt` formatting and leaving `tasks-api` and `tasks-db` untouched).

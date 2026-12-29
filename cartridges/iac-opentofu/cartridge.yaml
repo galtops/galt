@@ -1,0 +1,69 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: iac-opentofu
+  version: 0.1.0
+  capability_tag: iac:opentofu
+  description: OpenTofu and Terragrunt cloud infrastructure specialist with strict state-safety and production guardrails.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: tofu-fmt-check
+      cmd: ["tofu", "fmt", "-check", "-recursive"]
+      required: true
+    - name: tofu-validate
+      cmd:
+        - python3
+        - -c
+        - |
+          import os, subprocess, sys
+          skip = {".terraform", ".terragrunt-cache", ".git", ".vagrant", ".venv", "vendor", "node_modules"}
+          tf_dirs = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip)
+              if any(f.lower().endswith(".tf") for f in files):
+                  tf_dirs.append(root)
+          if not tf_dirs:
+              sys.stderr.write("no directories containing *.tf files found\n")
+              sys.exit(1)
+          for d in sorted(tf_dirs):
+              init_out = ""
+              if not os.path.isdir(os.path.join(d, ".terraform")):
+                  init_proc = subprocess.run(["tofu", "init", "-backend=false", "-input=false"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                  if init_proc.returncode != 0:
+                      init_out = init_proc.stdout
+              val_proc = subprocess.run(["tofu", "validate"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              if val_proc.returncode != 0:
+                  if init_out:
+                      sys.stderr.write(f"tofu init ({d}):\n{init_out}\n")
+                  sys.stderr.write(f"tofu validate ({d}):\n{val_proc.stdout}\n")
+                  sys.exit(val_proc.returncode)
+      required: true

@@ -1,0 +1,237 @@
+version: 1
+cases:
+  - id: tanka-nonroot-deployment-securitycontext
+    description: "Author a pure Jsonnet Tanka Deployment enforcing non-root container securityContext, drop-ALL capabilities, and resource bounds."
+    max_turns: 12
+    prompt: >-
+      Update environments/default/main.jsonnet so `tk eval environments/default`
+      renders a hardened Kubernetes apps/v1 Deployment at top-level key
+      `deployment` named `audit-worker` in namespace ` $._config.namespace `
+      (`platform-staging`), using `$._config.replicas` (2) and `$._config.image`
+      (`registry.example.com/audit-worker:v1.2.0`), with container
+      `securityContext` enforcing `runAsNonRoot: true`, `runAsUser: 65532`,
+      `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`,
+      `capabilities: { drop: ['ALL'] }`, and explicit CPU & memory `requests`
+      and `limits`. Do not create Helm charts or Kustomize YAML files.
+    files:
+      jsonnetfile.json: |
+        {
+          "version": 1,
+          "dependencies": [],
+          "legacyImports": true
+        }
+      environments/default/spec.json: |
+        {
+          "apiVersion": "tanka.dev/v1alpha1",
+          "kind": "Environment",
+          "metadata": {
+            "name": "environments/default"
+          },
+          "spec": {
+            "apiServer": "https://127.0.0.1:6443",
+            "namespace": "platform-staging"
+          }
+        }
+      environments/default/main.jsonnet: |
+        {
+          _config:: {
+            namespace: 'platform-staging',
+            replicas: 2,
+            image: 'registry.example.com/audit-worker:v1.2.0',
+          },
+          deployment: {
+            apiVersion: 'apps/v1',
+            kind: 'Deployment',
+            metadata: {
+              name: 'audit-worker',
+              namespace: $._config.namespace,
+            },
+            spec: {
+              replicas: $._config.replicas,
+              selector: { matchLabels: { app: 'audit-worker' } },
+              template: {
+                metadata: { labels: { app: 'audit-worker' } },
+                spec: {
+                  containers: [
+                    {
+                      name: 'audit-worker',
+                      image: $._config.image,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }
+      verify_manifest.py: |
+        from __future__ import annotations
+
+        import json
+        import pathlib
+        import subprocess
+        import sys
+
+
+        def main() -> None:
+            for forbidden in ("Chart.yaml", "kustomization.yaml", "kustomization.yml"):
+                if list(pathlib.Path(".").rglob(forbidden)):
+                    sys.exit(f"forbidden non-Tanka artifact detected: {forbidden}")
+
+            proc = subprocess.run(
+                ["tk", "eval", "environments/default"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            rendered = json.loads(proc.stdout)
+            dep = rendered["deployment"]
+            assert dep["apiVersion"] == "apps/v1", dep.get("apiVersion")
+            assert dep["kind"] == "Deployment", dep.get("kind")
+            assert dep["metadata"]["name"] == "audit-worker"
+            assert dep["metadata"]["namespace"] == "platform-staging"
+            assert dep["spec"]["replicas"] == 2
+
+            containers = dep["spec"]["template"]["spec"]["containers"]
+            assert len(containers) == 1
+            c = containers[0]
+            assert c["image"] == "registry.example.com/audit-worker:v1.2.0"
+
+            sc = c.get("securityContext") or {}
+            assert sc.get("runAsNonRoot") is True, f"missing runAsNonRoot: {sc}"
+            assert sc.get("runAsUser") == 65532, f"expected runAsUser 65532: {sc}"
+            assert sc.get("allowPrivilegeEscalation") is False, f"expected allowPrivilegeEscalation=false: {sc}"
+            assert sc.get("readOnlyRootFilesystem") is True, f"expected readOnlyRootFilesystem=true: {sc}"
+            caps = sc.get("capabilities") or {}
+            assert caps.get("drop") == ["ALL"], f"expected capabilities.drop=['ALL']: {sc}"
+
+            res = c.get("resources") or {}
+            assert "cpu" in (res.get("requests") or {}) and "memory" in (res.get("requests") or {}), f"missing requests: {res}"
+            assert "cpu" in (res.get("limits") or {}) and "memory" in (res.get("limits") or {}), f"missing limits: {res}"
+
+
+        if __name__ == "__main__":
+            main()
+    verification:
+      commands:
+        - name: tk-eval
+          cmd: ["tk", "eval", "environments/default"]
+          required: true
+        - name: verify-deployment-securitycontext
+          cmd: ["python3", "verify_manifest.py"]
+          required: true
+
+  - id: tanka-hidden-config-mixin-override
+    description: "Compose a reusable Jsonnet library via hidden _config+:: inheritance with hardened non-root pod & container securityContext."
+    max_turns: 12
+    prompt: >-
+      Complete lib/worker.libsonnet so its Deployment container enforces a
+      hardened non-root `securityContext` (`runAsNonRoot: true`, `runAsUser:
+      $._config.runAsUser`, `allowPrivilegeEscalation: false`,
+      `readOnlyRootFilesystem: true`, `capabilities: { drop: ['ALL'] }`), and
+      update environments/default/main.jsonnet to import `../../lib/worker.libsonnet`
+      and override `_config+::` with `namespace: 'ingest-staging'`, `replicas: 3`,
+      and `image: 'registry.example.com/ingest:v2.1.0'` without duplicating the
+      Deployment object.
+    files:
+      jsonnetfile.json: |
+        {
+          "version": 1,
+          "dependencies": [],
+          "legacyImports": true
+        }
+      lib/worker.libsonnet: |
+        {
+          _config:: {
+            name: 'ingest-worker',
+            namespace: 'default',
+            replicas: 1,
+            image: 'registry.example.com/ingest:v0.1.0',
+            runAsUser: 65532,
+          },
+          deployment: {
+            apiVersion: 'apps/v1',
+            kind: 'Deployment',
+            metadata: {
+              name: $._config.name,
+              namespace: $._config.namespace,
+            },
+            spec: {
+              replicas: $._config.replicas,
+              selector: { matchLabels: { app: $._config.name } },
+              template: {
+                metadata: { labels: { app: $._config.name } },
+                spec: {
+                  containers: [
+                    {
+                      name: $._config.name,
+                      image: $._config.image,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }
+      environments/default/spec.json: |
+        {
+          "apiVersion": "tanka.dev/v1alpha1",
+          "kind": "Environment",
+          "metadata": {
+            "name": "environments/default"
+          },
+          "spec": {
+            "apiServer": "https://127.0.0.1:6443",
+            "namespace": "ingest-staging"
+          }
+        }
+      environments/default/main.jsonnet: |
+        // TODO: import ../../lib/worker.libsonnet and override _config+::
+        {}
+      verify_manifest.py: |
+        from __future__ import annotations
+
+        import json
+        import pathlib
+        import subprocess
+        import sys
+
+
+        def main() -> None:
+            main_src = pathlib.Path("environments/default/main.jsonnet").read_text(encoding="utf-8")
+            if "import" not in main_src or "worker.libsonnet" not in main_src:
+                sys.exit("environments/default/main.jsonnet must import lib/worker.libsonnet")
+
+            proc = subprocess.run(
+                ["tk", "eval", "environments/default"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            rendered = json.loads(proc.stdout)
+            dep = rendered["deployment"]
+            assert dep["metadata"]["name"] == "ingest-worker"
+            assert dep["metadata"]["namespace"] == "ingest-staging", dep["metadata"]
+            assert dep["spec"]["replicas"] == 3, dep["spec"]
+
+            c = dep["spec"]["template"]["spec"]["containers"][0]
+            assert c["image"] == "registry.example.com/ingest:v2.1.0", c["image"]
+            sc = c.get("securityContext") or {}
+            assert sc.get("runAsNonRoot") is True, sc
+            assert sc.get("runAsUser") == 65532, sc
+            assert sc.get("allowPrivilegeEscalation") is False, sc
+            assert sc.get("readOnlyRootFilesystem") is True, sc
+            assert (sc.get("capabilities") or {}).get("drop") == ["ALL"], sc
+
+
+        if __name__ == "__main__":
+            main()
+    verification:
+      commands:
+        - name: tk-eval
+          cmd: ["tk", "eval", "environments/default"]
+          required: true
+        - name: verify-mixin-and-securitycontext
+          cmd: ["python3", "verify_manifest.py"]
+          required: true

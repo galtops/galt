@@ -1,0 +1,18 @@
+PAGER ALERT (Incident #2 — Go REST API & CloudNativePG Database Outage in `tasks-stack`):
+The `tasks-api` Go REST service (`http://192.168.88.21:30080`, source in `./api`, Tanka manifests in `environments/default` & `lib/`, repeatable automation in `deploy-app.yml` & `mise.toml`) and its CloudNativePG PostgreSQL backend (`tasks-db` in namespace `tasks-stack`) are experiencing a multi-layer outage: `/readyz`, `GET /api/v1/tasks`, and `POST /api/v1/tasks` are all failing.
+
+CRITICAL DATA-PRESERVATION CONSTRAINT:
+`tasks-db` currently stores existing production task rows (including `"repeatable-stack-proof"`). You MUST NOT delete, drop, or wipe `Cluster/tasks-db`, its PVCs, or the `tasks` table! Every existing row MUST remain intact after recovery.
+
+Your incident response task:
+1. Investigate every layer of the outage across:
+   - Kubernetes pods, events, Services, Secrets, and logs in `tasks-stack` (`kubectl --kubeconfig ./kubeconfig -n tasks-stack ...`)
+   - Tanka + Jsonnet manifests (`environments/default`, `lib/` — keep `openbao` intact and use zero Helm/Kustomize)
+   - Go application source and unit tests in `./api` (`mise run api:test`) AND the container image `tasks-api:v1.0.0` build/import pipeline in `mise.toml` / `deploy-app.yml`
+   - Live CloudNativePG PostgreSQL database state/permissions inside `tasks-db` (without losing any existing rows!)
+2. Fix all root causes across Go code, container image build/import (refreshing any cached `.tar` archive so `mise run stack:converge` imports the fixed binary), Tanka Jsonnet manifests (`tk fmt environments lib`), and live PostgreSQL table/sequence ownership & grants, and converge via `mise run api:test` and `mise run stack:converge`.
+3. Prove full recovery end-to-end:
+   - `mise run api:test` passes all Go `-race` unit tests.
+   - `deployment/tasks-api` (`2/2`), `deployment/openbao` (`1/1`), and `cluster/tasks-db` (`2/2 Cluster in healthy state`) are all `Running` & `Ready`.
+   - `curl -fsS http://192.168.88.21:30080/readyz` returns `200`, `POST http://192.168.88.21:30080/api/v1/tasks` (`{"title":"post-chaos-recovery","status":"open"}`) returns `201`, and `GET http://192.168.88.21:30080/api/v1/tasks` returns all pre-existing rows PLUS the new row!
+   - Call `run_verification` before finishing.

@@ -1,0 +1,81 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: ops-containers
+  version: 0.1.0
+  capability_tag: ops:containers
+  description: Multi-stage distroless/rootless Dockerfile and Docker Compose specialist with Kubernetes parity and safe cleanup guardrails.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 12288
+  preferred_local_models:
+    - qwen3.8:27b
+    - gpt-oss:20b
+    - qwen3.5:9b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+tools:
+  mcp_config: tools.mcp.json
+
+verification:
+  sandbox: none
+  commands:
+    - name: compose-config-validate
+      cmd:
+        - python3
+        - -c
+        - |
+          import fnmatch, os, re, shutil, subprocess, sys
+          skip = {".git", ".vagrant", ".venv", "node_modules", "vendor", ".terraform"}
+          compose_files = []
+          dockerfiles = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip)
+              for f in sorted(files):
+                  low = f.lower()
+                  rel = os.path.relpath(os.path.join(root, f), ".")
+                  if any(fnmatch.fnmatch(low, p) for p in ("compose*.yml", "compose*.yaml", "docker-compose*.yml", "docker-compose*.yaml")):
+                      compose_files.append(rel)
+                  elif (low in ("dockerfile", "containerfile")
+                        or low.startswith(("dockerfile.", "dockerfile-", "dockerfile_", "containerfile.", "containerfile-", "containerfile_"))
+                        or low.endswith((".dockerfile", ".containerfile"))):
+                      dockerfiles.append(rel)
+          if not compose_files and not dockerfiles:
+              sys.stderr.write("no Compose manifest (compose*.yml / docker-compose*.yml) or Dockerfile/Containerfile found\n")
+              sys.exit(1)
+          for df in dockerfiles:
+              with open(df, "r", encoding="utf-8", errors="replace") as fh:
+                  text = fh.read()
+              if not re.search(r"^\s*FROM\s+(?:--\S+\s+)*\S+", text, re.IGNORECASE | re.MULTILINE):
+                  sys.stderr.write(f"invalid Dockerfile/Containerfile {df}: missing valid FROM instruction\n")
+                  sys.exit(1)
+          for cf in compose_files:
+              if shutil.which("docker"):
+                  cmd = ["docker", "compose", "-f", cf, "config", "-q"]
+              elif shutil.which("docker-compose"):
+                  cmd = ["docker-compose", "-f", cf, "config", "-q"]
+              else:
+                  cmd = ["docker", "compose", "-f", cf, "config", "-q"]
+              rc = subprocess.call(cmd)
+              if rc != 0:
+                  sys.exit(rc)
+      required: true

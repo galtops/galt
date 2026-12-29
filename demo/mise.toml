@@ -1,0 +1,247 @@
+# GaltOps End-to-End Demo & Chaos Recording Automation
+# Run from `demo/` with DEMO_DIR pointing at your target cluster workspace:
+#   export DEMO_DIR="$PWD/../demo-stack"   # or your active Vagrant k8s workspace
+#   mise run demo:short-prep && mise run demo:short-stage1 && mise run demo:short-stage2
+
+[env]
+GALT_BIN = "{{config_root}}/../bin/galt"
+DEMO_MIG_DIR = "{{env.DEMO_MIG_DIR | default(value='/tmp/galtops-helm-mig-demo')}}"
+PYTHONDONTWRITEBYTECODE = "1"
+
+[tasks."preflight"]
+description = "Build static binary (CGO_ENABLED=0) and verify providers + 12 Cartridges"
+run = '''
+set -euo pipefail
+(cd .. && CGO_ENABLED=0 go build -o ./bin/galt ./cmd/galt)
+"$GALT_BIN" cartridge load ../cartridges/k8s-helm-kustomize >/dev/null
+"$GALT_BIN" cartridge load ../cartridges/k8s-tanka >/dev/null
+"$GALT_BIN" cartridge load ../cartridges/sec-vault >/dev/null
+"$GALT_BIN" providers list
+"$GALT_BIN" cartridge list
+'''
+
+# ---------------------------------------------------------------------------
+# Isolated Helm + Kustomize CRD Drift -> Zero-Deletion Tanka Migration
+# (Runs strictly inside namespace `demo-helm-mig` + `/tmp/galtops-helm-mig-demo`)
+# ---------------------------------------------------------------------------
+
+[tasks."demo:mig-setup"]
+description = "Deploy legacy Helm release + CR in isolated demo-helm-mig and trigger >262KiB CRD upgrade drift"
+run = 'python3 ./scripts/setup_helm_mig.py --mig-dir "$DEMO_MIG_DIR" --work-dir "${DEMO_DIR:-}"'
+
+[tasks."demo:mig-audit"]
+description = "Audit Helm CRD & Kustomize drift in Shadow Mode via Base k8s:helm-kustomize"
+run = '''
+"$GALT_BIN" run --tag k8s:helm-kustomize --mode shadow --agent --max-turns 24 \
+  --verify --capture-recipe --work-dir "$DEMO_MIG_DIR" \
+  --prompt-file ./prompts/09_audit_helm_crd_drift.txt
+'''
+
+[tasks."demo:mig-handoff"]
+description = "Human-gated Zero-Deletion Helm -> Tanka migration (Shadow diff + 4 CRD/SSA/UID gates)"
+run = '''
+set -euo pipefail
+python3 -c '
+import shutil, tarfile
+from pathlib import Path
+mig = Path("'"$DEMO_MIG_DIR"'")
+targets = [mig / "legacy-helm", mig / "overlays"]
+existing = [t for t in targets if t.exists()]
+if existing:
+    with tarfile.open(mig / ".retired-legacy-helm-kustomize.tar.gz", "w:gz") as tf:
+        for t in existing:
+            tf.add(t, arcname=t.name)
+            shutil.rmtree(t)
+'
+"$GALT_BIN" run --tag k8s:tanka --mode shadow --agent --max-turns 28 \
+  --verify --capture-recipe --work-dir "$DEMO_MIG_DIR" \
+  --prompt-file ./prompts/10_migrate_helm_to_tanka.txt
+python3 ./scripts/converge_and_verify_tanka_mig.py --mig-dir "$DEMO_MIG_DIR"
+'''
+
+[tasks."demo:mig-reset"]
+description = "Purge isolated demo-helm-mig namespace, synthetic CRD, and /tmp scratch workspace"
+run = 'python3 ./scripts/setup_helm_mig.py --mig-dir "$DEMO_MIG_DIR" --work-dir "${DEMO_DIR:-}" --reset'
+
+# ---------------------------------------------------------------------------
+# Full-Stack Greenfield Build Stages (Empty Directory -> HA K8s + Go + Tanka + OpenBao)
+# ---------------------------------------------------------------------------
+
+[tasks."build:k8s"]
+description = "Build multi-distro HA kubeadm Ansible roles + converge 4 Vagrant libvirt VMs"
+run = '''
+mkdir -p "${DEMO_DIR:?set DEMO_DIR}"
+"$GALT_BIN" run --tag config:ansible --mode apply --agent --max-turns 64 --shell auto \
+  --review tier-up --verify --capture-recipe --work-dir "$DEMO_DIR" \
+  --prompt-file ./prompts/01_k8s_cluster.txt
+'''
+
+[tasks."build:api"]
+description = "Build production Go REST API (-race tested) + non-root static Dockerfile"
+run = '''
+"$GALT_BIN" run --tag lang:go --mode apply --agent --max-turns 48 --shell auto \
+  --review tier-up --verify --capture-recipe --work-dir "${DEMO_DIR:?set DEMO_DIR}" \
+  --prompt-file ./prompts/02_go_rest_api.txt
+'''
+
+[tasks."build:tanka"]
+description = "Deploy CloudNativePG HA Postgres + tasks-api declaratively via Tanka + Jsonnet"
+run = '''
+"$GALT_BIN" run --tag k8s:tanka --mode apply --agent --max-turns 56 --shell auto \
+  --review tier-up --verify --capture-recipe --work-dir "${DEMO_DIR:?set DEMO_DIR}" \
+  --prompt-file ./prompts/03_tanka_cnpg_deploy.txt
+'''
+
+[tasks."build:vault"]
+description = "Deploy OpenBao (Vault KV-v2 secrets server) via sec:vault Cartridge"
+run = '''
+"$GALT_BIN" run --tag sec:vault --mode apply --agent --max-turns 40 --shell auto \
+  --review tier-up --verify --capture-recipe --work-dir "${DEMO_DIR:?set DEMO_DIR}" \
+  --prompt-file ./prompts/04_openbao_deploy.txt
+'''
+
+# ---------------------------------------------------------------------------
+# Chaos Fault Injection & Component Recovery Primitives
+# ---------------------------------------------------------------------------
+
+[tasks."break:all"]
+description = "Inject full multi-layer faults across Vault, Go API/Tanka/Postgres, and K8s LB/CoreDNS"
+run = 'python3 ./scripts/inject_chaos.py --work-dir "${DEMO_DIR:?set DEMO_DIR}" --layer all --mode full'
+
+[tasks."break:apps"]
+description = "Inject faults across OpenBao (:30200) and Go API + Tanka + CloudNativePG (:30080)"
+run = 'python3 ./scripts/inject_chaos.py --work-dir "${DEMO_DIR:?set DEMO_DIR}" --layer vault,app-db --mode full'
+
+[tasks."break:random"]
+description = "Inject a randomized non-destructive subset of faults across all layers"
+run = 'python3 ./scripts/inject_chaos.py --work-dir "${DEMO_DIR:?set DEMO_DIR}" --layer all --mode random'
+
+[tasks."verify:broken"]
+description = "Display live outage symptoms on camera before launching recovery"
+run = 'bash ./scripts/verify_broken.sh "${DEMO_DIR:?set DEMO_DIR}"'
+
+[tasks."recover:app-db-shadow"]
+description = "Human-Gated Shadow Mode recovery for Go API + Tanka + Postgres (blocks kubeconfig read, local verify before cluster apply)"
+run = '''
+set -euo pipefail
+"$GALT_BIN" run --tag k8s:tanka --mode shadow --agent --max-turns 36 \
+  --verify --capture-recipe --work-dir "${DEMO_DIR:?set DEMO_DIR}" \
+  --prompt-file ./prompts/07b_recover_app_db_shadow.txt
+bash ./scripts/converge_approved_app_db.sh "$DEMO_DIR"
+'''
+
+[tasks."recover:vault-earned"]
+description = "Earned Autonomy (--auto-approve-verified) recovery for OpenBao with filesystem checkpoint & local pre-verify"
+run = '''
+set -euo pipefail
+"$GALT_BIN" run --tag sec:vault --auto-approve-verified --agent --max-turns 28 \
+  --verify --capture-recipe --work-dir "${DEMO_DIR:?set DEMO_DIR}" \
+  --prompt-file ./prompts/06b_recover_openbao_earned.txt
+bash ./scripts/converge_approved_openbao.sh "$DEMO_DIR"
+'''
+
+[tasks."recover:k8s"]
+description = "Recover Kubernetes HAProxy control-plane VIP (:6443) + CoreDNS"
+run = '''
+set -euo pipefail
+"$GALT_BIN" run --tag config:ansible --mode apply --agent --max-turns 36 --shell auto \
+  --review tier-up --verify --capture-recipe --work-dir "${DEMO_DIR:?set DEMO_DIR}" \
+  --prompt-file ./prompts/05_recover_k8s_cluster.txt
+KUBECTL_BIN="${KUBECTL_BIN:-$(command -v kubectl || echo "$HOME/.local/share/mise/installs/kubectl/latest/kubectl")}"
+"$KUBECTL_BIN" --kubeconfig "$DEMO_DIR/kubeconfig" get nodes
+"$KUBECTL_BIN" --kubeconfig "$DEMO_DIR/kubeconfig" -n kube-system rollout status deployment/coredns --timeout=60s
+'''
+
+[tasks."tickets"]
+description = "Generate jq-validated incident_tickets.json and INCIDENT_TICKETS.txt"
+run = '''
+"$GALT_BIN" run --tag k8s:tanka --mode apply --agent --max-turns 28 --shell auto \
+  --review tier-up --verify --work-dir "${DEMO_DIR:?set DEMO_DIR}" \
+  --prompt-file ./prompts/08_incident_tickets.txt
+'''
+
+[tasks."verify:recovered"]
+description = "Run end-to-end post-recovery stack & PostgreSQL data-preservation checks"
+run = 'bash ./scripts/verify_recovered.sh "${DEMO_DIR:?set DEMO_DIR}"'
+
+[tasks."metrics"]
+description = "Print SQLite local $0 GPU token share, recipe cache hits, and Frontier API list-price savings"
+run = 'python3 ./scripts/report_metrics.py --since 24h'
+
+# ---------------------------------------------------------------------------
+# Recording Track 1: SHORT DEMO (~90-120s Cut — Human Gate -> Earned Autonomy)
+# ---------------------------------------------------------------------------
+
+[tasks."demo:short-prep"]
+description = "Short Demo Prep: Setup Helm CRD drift snapshot + break OpenBao & Go API/Postgres"
+run = '''
+set -euo pipefail
+mise run preflight
+mise run demo:mig-setup
+mise run break:apps
+'''
+
+[tasks."demo:short-stage1"]
+description = "Short Demo Stage 1 (Human-Gated): Show outage + CRD drift -> Shadow Mode fix (kubeconfig blocked, manual APPROVE, 0 rows lost)"
+run = '''
+set -euo pipefail
+python3 ./scripts/quantify_crd_drift.py --mig-dir "$DEMO_MIG_DIR"
+mise run verify:broken
+mise run recover:app-db-shadow
+'''
+
+[tasks."demo:short-stage2"]
+description = "Short Demo Stage 2 (Earned Autonomy): Auto-approved verified recipe recovery on OpenBao + metrics & incident tickets"
+run = '''
+set -euo pipefail
+mise run recover:vault-earned
+mise run verify:recovered
+mise run metrics
+'''
+
+# ---------------------------------------------------------------------------
+# Recording Track 2: LONG DEMO (~6-8m Full Walkthrough — Helm->Tanka + Chaos)
+# ---------------------------------------------------------------------------
+
+[tasks."demo:long-act1"]
+description = "Long Demo Act 1: Base k8s:helm-kustomize >262KiB CRD & Kustomize governance audit in demo-helm-mig"
+run = '''
+set -euo pipefail
+mise run demo:mig-setup
+mise run demo:mig-audit
+'''
+
+[tasks."demo:long-act2"]
+description = "Long Demo Act 2: Human-gated Zero-Deletion Helm -> Tanka migration (4 CRD/SSA gates + intact CR UID proof)"
+run = 'mise run demo:mig-handoff'
+
+[tasks."demo:long-act3"]
+description = "Long Demo Act 3: Multi-layer chaos injection -> verify:broken -> Human-Gated Shadow recovery on Go API & Postgres"
+run = '''
+set -euo pipefail
+mise run break:all
+mise run verify:broken
+mise run recover:k8s
+mise run recover:app-db-shadow
+'''
+
+[tasks."demo:long-act4"]
+description = "Long Demo Act 4: Earned Autonomy (--auto-approve-verified) recovery on OpenBao with filesystem rollback safety"
+run = 'mise run recover:vault-earned'
+
+[tasks."demo:long-act5"]
+description = "Long Demo Act 5: Full stack verification, shift-closure incident tickets, and unit-economics scorecard"
+run = '''
+set -euo pipefail
+mise run tickets
+mise run verify:recovered
+mise run metrics
+'''
+
+# ---------------------------------------------------------------------------
+# Pro Production & Migration Cartridge (.cartridge.enc v2) Standalone Demo
+# ---------------------------------------------------------------------------
+
+[tasks."demo:pro-cartridge"]
+description = "Demonstrate per-customer .cartridge.enc v2 keygen, keyless CISO verify, 0-DB-write install, and GaltOps-Commercial dry-run"
+run = 'bash ./scripts/demo_pro_cartridge.sh'

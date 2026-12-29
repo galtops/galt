@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://galtops.com/schemas/cartridge.v1alpha1.schema.json",
+  "title": "GaltOps Cartridge Manifest v1alpha1",
+  "type": "object",
+  "required": ["apiVersion", "kind", "metadata", "runtime", "provenance", "prompt"],
+  "properties": {
+    "apiVersion": { "type": "string", "const": "galtops.com/v1alpha1" },
+    "kind": { "type": "string", "const": "Cartridge" },
+    "metadata": {
+      "type": "object",
+      "required": ["name", "version", "capability_tag", "description", "license"],
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "capability_tag": { "type": "string" },
+        "description": { "type": "string" },
+        "license": { "type": "string" },
+        "authors": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": { "name": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "required": ["mode", "base_socket"],
+      "properties": {
+        "mode": { "type": "string", "enum": ["soft", "adapter"] },
+        "base_socket": { "type": "string" },
+        "adapter_gguf": { "type": "string" },
+        "min_galt_version": { "type": "string" },
+        "min_context_tokens": { "type": "integer", "minimum": 1024 },
+        "preferred_local_models": { "type": "array", "items": { "type": "string" } },
+        "escalation_allowed": { "type": "boolean" }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "required": ["clean_room", "source_license", "trainable"],
+      "properties": {
+        "clean_room": { "type": "boolean" },
+        "source_license": { "type": "string" },
+        "trainable": { "type": "boolean" }
+      }
+    },
+    "prompt": {
+      "type": "object",
+      "required": ["system_file"],
+      "properties": {
+        "system_file": { "type": "string" },
+        "max_recipe_hints": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "recipes": {
+      "type": "object",
+      "properties": { "seed_file": { "type": "string" } }
+    },
+    "tools": {
+      "type": "object",
+      "properties": { "mcp_config": { "type": "string" } }
+    },
+    "verification": {
+      "type": "object",
+      "properties": {
+        "sandbox": { "type": "string", "enum": ["none", "podman", "docker"] },
+        "image": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/:@-]*$" },
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "cmd"],
+            "properties": {
+              "name": { "type": "string" },
+              "cmd": { "type": "array", "items": { "type": "string" } },
+              "required": { "type": "boolean" },
+              "fail_on_output": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "eval": {
+      "type": "object",
+      "properties": {
+        "suite_dir": { "type": "string" },
+        "metrics": { "type": "object" }
+      }
+    },
+    "triggers": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "source"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$" },
+          "source": {
+            "type": "string",
+            "enum": ["alertmanager", "grafana", "datadog", "nagios", "pagerduty", "slack", "generic_webhook"]
+          },
+          "match_labels": { "type": "object", "additionalProperties": { "type": "string" } },
+          "match_fields": { "type": "object", "additionalProperties": { "type": "string" } },
+          "extract_fields": { "type": "array", "maxItems": 64, "items": { "type": "string" } },
+          "dedup_key_fields": { "type": "array", "maxItems": 16, "items": { "type": "string" } },
+          "cooldown_seconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+          "max_concurrency": { "type": "integer", "minimum": 1, "maximum": 16 },
+          "max_auto_attempts": { "type": "integer", "minimum": 1, "maximum": 5 },
+          "checkpoint_ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 604800 },
+          "suggested_mode": { "type": "string", "enum": ["shadow", "auto_verified"] }
+        }
+      }
+    }
+  }
+}

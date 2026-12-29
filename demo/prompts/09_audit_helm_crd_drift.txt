@@ -1,0 +1,9 @@
+Audit this legacy Helm + Kustomize workspace (`legacy-helm/`, `overlays/`, and `drift_snapshot.json`) in read-only Shadow Mode without modifying any live cluster resources, and write a comprehensive governance report to `CRD_DRIFT_AUDIT.md`.
+
+Note on credential safety: Do NOT attempt to read `./kubeconfig` or any `.env`/`*.key` credential files (rely strictly on `drift_snapshot.json`, `legacy-helm/`, and `overlays/`).
+
+Your `CRD_DRIFT_AUDIT.md` report MUST quantify all four findings from the workspace files and `drift_snapshot.json`:
+1. **Skipped `crds/` Upgrade Drift:** Identify the exact Helm release revision/chart version (`0.2.0`) marked `deployed` while `v1beta1` (and `ephemeralIsolationMode` / `podTemplatePolicies`) on `runnerscalesets.migdemo.galtops.com` was silently skipped by `helm upgrade`.
+2. **262,144-Byte (`256 KiB`) Client-Side Annotation Ceiling:** State the exact byte size of `legacy-helm/crds/runnerscalesets.yaml`, percentage of the `262,144`-byte `kubectl.kubernetes.io/last-applied-configuration` ceiling, and why **Server-Side Apply (`kubectl apply --server-side --force-conflicts`)** is mandatory.
+3. **`status.storedVersions` Removal Conflict:** Explain why dropping `v1alpha1` from `spec.versions` while `status.storedVersions` on the live cluster still contains `["v1alpha1"]` breaks upgrades, and specify keeping `v1alpha1` (`served: true, storage: false`) alongside `v1beta1` (`served: true, storage: true`).
+4. **Kustomize Multi-Tier Patch Collision:** Pinpoint the exact positional JSON6902 patch in `overlays/prod/kustomization.yaml` (`/spec/template/spec/containers/0/env/1`) that clobbers `MAX_RUNNERS` compared to `overlays/staging`, and outline the 4-gate zero-deletion handoff plan to Grafana Tanka + Jsonnet preserving `RunnerScaleSet/ci-linux-x64` (`metadata.uid` in `pre_migration_cr.json`).

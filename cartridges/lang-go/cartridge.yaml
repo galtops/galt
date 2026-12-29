@@ -1,0 +1,100 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: lang-go
+  version: 0.1.0
+  capability_tag: lang:go
+  description: Focused specialist for idiomatic Go, explicit error handling, and zero-CGO tooling.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.5:9b
+    - qwen3.6:35b
+    - gemma4:26b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+tools:
+  # Optional in Phase 1; resolved when MCP tool bindings land in Phase 2.
+  mcp_config: tools.mcp.json
+
+verification:
+  sandbox: none
+  commands:
+    - name: gofmt
+      cmd:
+        - sh
+        - -c
+        - |
+          files="$(find . \( -name vendor -o -name .git -o -name .vagrant -o -name .venv -o -name .cache -o -name .galt -o -name node_modules -o -name .terraform \) -prune -o -type f -name '*.go' -print)"
+          if [ -z "$files" ]; then
+            echo "no .go files found" >&2
+            exit 1
+          fi
+          find . \( -name vendor -o -name .git -o -name .vagrant -o -name .venv -o -name .cache -o -name .galt -o -name node_modules -o -name .terraform \) -prune -o -type f -name '*.go' -exec gofmt -l {} +
+      required: true
+      fail_on_output: true
+    - name: go-vet
+      cmd:
+        - sh
+        - -c
+        - |
+          mods="$(find . \( -name vendor -o -name .git -o -name .vagrant -o -name .venv -o -name .cache -o -name .galt -o -name node_modules -o -name .terraform \) -prune -o -type f -name 'go.mod' -print | sort)"
+          if [ -z "$mods" ]; then
+            echo "no go.mod found" >&2
+            exit 1
+          fi
+          printf '%s\n' "$mods" | while IFS= read -r m; do
+            d="$(dirname "$m")"
+            (cd "$d" && go vet ./...) || exit 1
+          done
+      required: true
+    - name: go-test-race
+      cmd:
+        - sh
+        - -c
+        - |
+          mods="$(find . \( -name vendor -o -name .git -o -name .vagrant -o -name .venv -o -name .cache -o -name .galt -o -name node_modules -o -name .terraform \) -prune -o -type f -name 'go.mod' -print | sort)"
+          if [ -z "$mods" ]; then
+            echo "no go.mod found" >&2
+            exit 1
+          fi
+          use_race=0
+          if [ "${CGO_ENABLED:-}" != "0" ] && { command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; }; then
+            use_race=1
+          fi
+          printf '%s\n' "$mods" | while IFS= read -r m; do
+            d="$(dirname "$m")"
+            if [ "$use_race" = "1" ]; then
+              (cd "$d" && CGO_ENABLED=1 go test -race -count=1 ./...) || exit 1
+            else
+              (cd "$d" && go test -count=1 ./...) || exit 1
+            fi
+          done
+      required: true
+
+eval:
+  suite_dir: eval/
+  metrics:
+    baseline_pass_rate: null
+    cartridge_pass_rate: null
+    avg_tokens_saved_pct: null

@@ -1,0 +1,47 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: lang-python
+  version: 0.1.0
+  capability_tag: lang:python
+  description: Clean-host Python 3.12+ specialist for stdlib/virtualenv scripts, CLI tooling, and typed data pipelines.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+tools:
+  mcp_config: tools.mcp.json
+
+verification:
+  sandbox: none
+  commands:
+    - name: py-compileall
+      cmd: ["python3", "-m", "compileall", "-q", "."]
+      required: true
+    - name: py-unittest
+      cmd: ["python3", "-m", "unittest", "discover", "-s", "."]
+      required: true

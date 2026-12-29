@@ -1,0 +1,230 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: config-ansible
+  version: 0.1.0
+  capability_tag: config:ansible
+  description: Idempotent Ansible host/cluster provisioning specialist with FQCN modules, check-mode safety, and clean-host validation.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 12288
+  preferred_local_models:
+    - qwen3.8:27b
+    - gpt-oss:20b
+    - qwen3.5:9b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+tools:
+  mcp_config: tools.mcp.json
+
+verification:
+  sandbox: none
+  commands:
+    - name: ansible-syntax-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import glob, json, os, re, shutil, subprocess, sys, tempfile
+          def is_playbook_yaml(path):
+              if not os.path.isfile(path) or not path.lower().endswith((".yml", ".yaml")):
+                  return False
+              try:
+                  with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                      lines = fh.readlines()
+              except OSError:
+                  return False
+              saw_top_list = False
+              play_key_indent = None
+              for raw in lines:
+                  stripped = raw.strip()
+                  if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+                      continue
+                  indent = len(raw) - len(raw.lstrip(" "))
+                  if not saw_top_list:
+                      if indent == 0 and (raw.startswith("- ") or stripped == "-"):
+                          saw_top_list = True
+                          if re.match(r"^-\s+(?:hosts|(?:ansible\.builtin\.)?import_playbook)\s*:", raw):
+                              return True
+                          if raw.startswith("- "):
+                              play_key_indent = len(raw) - len(raw[1:].lstrip(" "))
+                      else:
+                          return False
+                  else:
+                      if indent == 0:
+                          if raw.startswith("- ") or stripped == "-":
+                              if re.match(r"^-\s+(?:hosts|(?:ansible\.builtin\.)?import_playbook)\s*:", raw):
+                                  return True
+                              play_key_indent = None
+                              if raw.startswith("- "):
+                                  play_key_indent = len(raw) - len(raw[1:].lstrip(" "))
+                          else:
+                              return False
+                      else:
+                          if play_key_indent is None:
+                              play_key_indent = indent
+                          if indent == play_key_indent and re.match(r"^(?:hosts|(?:ansible\.builtin\.)?import_playbook)\s*:", stripped):
+                              return True
+              return False
+          def env_for_playbook(pb=None):
+              env = os.environ.copy()
+              tmp_root = tempfile.gettempdir()
+              env.setdefault("ANSIBLE_LOCAL_TEMP", os.path.join(tmp_root, "galt-ansible-local-tmp"))
+              home_dir = os.path.expanduser("~")
+              home_ans = os.path.join(home_dir, ".ansible")
+              check_dir = home_ans if os.path.exists(home_ans) else home_dir
+              if not os.access(check_dir, os.W_OK):
+                  env.setdefault("ANSIBLE_HOME", os.path.join(tmp_root, "galt-ansible-home"))
+              rpaths = []
+              if os.path.isdir("roles"):
+                  rpaths.append(os.path.abspath("roles"))
+              if pb:
+                  pb_dir = os.path.dirname(os.path.abspath(pb))
+                  for cand in (os.path.join(pb_dir, "roles"), os.path.join(os.path.dirname(pb_dir), "roles")):
+                      if os.path.isdir(cand) and cand not in rpaths:
+                          rpaths.append(cand)
+              if rpaths:
+                  existing = env.get("ANSIBLE_ROLES_PATH", "")
+                  if existing:
+                      rpaths.append(existing)
+                  env["ANSIBLE_ROLES_PATH"] = os.pathsep.join(rpaths)
+              return env
+          skip_parts = {"roles", "group_vars", "host_vars", ".vagrant", ".git", ".venv", "tasks", "handlers", "templates", "defaults", "vars", "files", "meta", "molecule", "node_modules", "vendor"}
+          candidates = []
+          for pat in ["site.yml", "site.yaml", "playbook.yml", "playbook.yaml", "main.yml", "main.yaml", "deploy*.yml", "deploy*.yaml", "playbooks/*.yml", "playbooks/*.yaml", "*/playbooks/*.yml", "*/playbooks/*.yaml"]:
+              for m in sorted(glob.glob(pat)):
+                  norm = m.replace("\\", "/").lstrip("./")
+                  parts = norm.split("/")
+                  if any(p in skip_parts for p in parts[:-1]):
+                      continue
+                  if os.path.isfile(m) and norm not in candidates:
+                      candidates.append(norm)
+          for pat in ["*.yml", "*.yaml", "*/*.yml", "*/*.yaml"]:
+              for m in sorted(glob.glob(pat)):
+                  norm = m.replace("\\", "/").lstrip("./")
+                  parts = norm.split("/")
+                  if any(p in (skip_parts | {"inventory", "inventories"}) for p in parts[:-1]):
+                      continue
+                  if norm not in candidates and is_playbook_yaml(m):
+                      candidates.append(norm)
+          cand_set = set(candidates)
+          invs = []
+          inv_skip = skip_parts | {"playbooks"}
+          for pat in ["inventory.yml", "inventory.yaml", "inventory.ini", "hosts.yml", "hosts.yaml", "hosts.ini",
+                      "inventory/hosts*", "inventory/*.yml", "inventory/*.yaml", "inventory/*.ini",
+                      "**/inventory*.yml", "**/inventory*.yaml", "**/inventory*.ini",
+                      "**/hosts*.yml", "**/hosts*.yaml", "**/hosts*.ini"]:
+              for m in sorted(glob.glob(pat, recursive=True)):
+                  norm = m.replace("\\", "/").lstrip("./")
+                  parts = norm.split("/")
+                  if any(p in inv_skip for p in parts[:-1]):
+                      continue
+                  if norm in cand_set or is_playbook_yaml(m):
+                      continue
+                  if os.path.isfile(m) and norm not in invs:
+                      invs.append(norm)
+          if not invs:
+              invs = ["localhost,"]
+          if not candidates:
+              sys.stderr.write("no top-level Ansible playbook found (expected site.yml, playbook.yaml, playbooks/*.yml, or top-level YAML list with hosts/import_playbook)\n")
+              sys.exit(1)
+          real_invs = [i for i in invs if i != "localhost,"]
+          for pb in candidates:
+              pb_env = env_for_playbook(pb)
+              for inv in invs:
+                  rc = subprocess.call(["ansible-playbook", "-i", inv, "--syntax-check", pb], env=pb_env)
+                  if rc != 0:
+                      sys.exit(rc)
+              if real_invs:
+                  saw_plays = False
+                  matched_any = False
+                  for inv in real_invs:
+                      out = subprocess.check_output(["ansible-playbook", "-i", inv, "--list-hosts", pb], env=pb_env, text=True, stderr=subprocess.STDOUT)
+                      counts = [int(n) for n in re.findall(r"hosts\s*\((\d+)\):", out)]
+                      if counts:
+                          saw_plays = True
+                          if sum(counts) > 0:
+                              matched_any = True
+                  if saw_plays and not matched_any:
+                      sys.stderr.write(f"inventory mismatch: playbook {pb} matched 0 hosts across all discovered inventories {real_invs} (check group hierarchy/children)\n")
+                      sys.exit(1)
+          task_files = []
+          for pat in ["tasks/*.yml", "tasks/*.yaml", "roles/*/tasks/*.yml", "roles/*/tasks/*.yaml"]:
+              for tf in sorted(glob.glob(pat)):
+                  if os.path.isfile(tf) and os.path.basename(tf) not in ("main.yml", "main.yaml") and tf not in task_files:
+                      task_files.append(tf)
+          if task_files:
+              plays = [{"name": f"validate {tf}", "hosts": "localhost", "gather_facts": False, "tasks": [{"ansible.builtin.import_tasks": os.path.abspath(tf)}]} for tf in task_files]
+              with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fp:
+                  json.dump(plays, fp)
+                  tmp_pb = fp.name
+              try:
+                  rc = subprocess.call(["ansible-playbook", "-i", "localhost,", "--syntax-check", tmp_pb], env=env_for_playbook())
+                  if rc != 0:
+                      sys.exit(rc)
+              finally:
+                  if os.path.exists(tmp_pb):
+                      os.unlink(tmp_pb)
+          try:
+              import jinja2
+              j2_env = jinja2.Environment()
+          except ImportError:
+              j2_env = None
+          if j2_env is not None:
+              for j2_path in sorted(glob.glob("**/*.j2", recursive=True)):
+                  norm = j2_path.replace("\\", "/").lstrip("./")
+                  if any(p in {".vagrant", ".git", ".venv", "node_modules", "vendor"} for p in norm.split("/")):
+                      continue
+                  if os.path.isfile(j2_path):
+                      with open(j2_path, "r", encoding="utf-8", errors="replace") as fh:
+                          j2_src = fh.read()
+                      try:
+                          j2_env.parse(j2_src, filename=norm)
+                      except jinja2.TemplateSyntaxError as exc:
+                          sys.stderr.write(f"Jinja2 syntax error in {norm}:{exc.lineno}: {exc.message}\n")
+                          sys.exit(1)
+          if os.path.isfile("mise.toml"):
+              try:
+                  import tomllib
+                  with open("mise.toml", "rb") as fh:
+                      tomllib.load(fh)
+              except ImportError:
+                  pass
+              except Exception as exc:
+                  sys.stderr.write(f"TOML syntax error in mise.toml: {exc}\n")
+                  sys.exit(1)
+          if os.path.isfile("Vagrantfile"):
+              if shutil.which("ruby"):
+                  rc = subprocess.call(["ruby", "-c", "Vagrantfile"])
+                  if rc != 0:
+                      sys.exit(rc)
+              if shutil.which("vagrant"):
+                  v_env = os.environ.copy()
+                  home_dir = os.path.expanduser("~")
+                  v_home = os.path.join(home_dir, ".vagrant.d")
+                  v_check = v_home if os.path.exists(v_home) else home_dir
+                  if not os.access(v_check, os.W_OK):
+                      v_env.setdefault("VAGRANT_HOME", os.path.join(tempfile.gettempdir(), "galt-vagrant-home"))
+                  rc = subprocess.call(["vagrant", "validate", "--ignore-provider"], env=v_env)
+                  if rc != 0:
+                      sys.exit(rc)
+      required: true

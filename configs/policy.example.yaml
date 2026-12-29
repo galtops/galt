@@ -1,0 +1,71 @@
+# Copy to ~/.config/galt/policy.yaml (created automatically by `galt init`)
+# or add stricter repo-scoped shell guardrails in <repo>/.galt/policy.yaml.
+version: 1
+
+# External / Team / Commercial deployments: set `commercial_mode: true` (or run `galt init --commercial`)
+# to enforce the 3-tier commercial execution policy:
+#   - Tier 1: Local / OSS inference (Ollama, vLLM, llama.cpp, SGLang, LocalAI, or optional InsightForge)
+#   - Tier 2: Optional per-user official CLI delegation (opt-in below; interactive TTY [ESCALATE] only, concurrency=1)
+#   - Tier 3: BYOK Enterprise APIs (required for CI/CD, daemon/MCP, batch, and parallel subagent fan-out)
+# Local personal dev / dogfooding default remains `false`.
+commercial_mode: false
+
+# Tier 2 Commercial CLI Delegation (applies only when commercial_mode: true; defaults to false).
+# Permits an individual operator on an interactive TTY workstation to delegate explicit [ESCALATE]
+# handoffs to unmodified, locally installed official provider CLIs (claude, agy, codex, cursor)
+# authenticated directly by that user. Fails closed on non-TTY, CI=true, daemon/MCP, or batch;
+# hard-clamps concurrency to 1; never reads vendor auth files; and marks outputs trainable=false.
+allow_user_cli_delegate: false
+allowed_cli_delegates: []
+
+# Default operator execution mode ("auto", "shadow", or "apply").
+default_execution_mode: "auto"
+
+# Provider-aware parallel multi-agent concurrency limits.
+concurrency:
+  local_single_gpu: 2
+  local_dual_gpu: 1
+  cloud_api: 4
+  subscription_cli: 1
+
+# Workstation command-execution guardrails layered onto /shell (prompt & auto modes).
+shell:
+  default_mode: "off"
+  clean_host_protection: true
+
+  # Optional VM / libvirt domain patterns that run_command must never touch.
+  # Supports '*' and '[a-z]' globs (e.g. ["prod-vm-*", "lab_host[a-f]"]).
+  protected_vm_patterns: []
+
+  # Infrastructure target names (namespaces, clusters, workspaces) where mutating
+  # kubectl / helm / tk / tofu / terraform / terragrunt commands are blocked.
+  protected_infra_targets:
+    - "prod"
+    - "production"
+
+  # Optional additional host binaries or full-command regexes to block.
+  blocked_binaries: []
+  blocked_command_regexes: []
+
+# Automatic multi-turn context compaction sizing.
+compaction:
+  # 0 = auto-detect from each model's live context window (~68-72% of effective num_ctx).
+  # Set a positive integer (e.g. 32768 or 65536) to force a fixed default ceiling.
+  default_budget_tokens: 0
+  # 0 = adaptive ratio (0.68 for <=32k windows, 0.72 for >32k windows), or explicit [0.25..0.92].
+  target_ratio: 0
+  # Upper bound on auto-detected compaction budgets so 256k-1M models stay fast & economical.
+  max_auto_budget_tokens: 98304
+  min_auto_budget_tokens: 4096
+
+# Clean-room QLoRA training eligibility overrides (ADR-001).
+# Note: Proprietary providers (OpenRouter, Subscription CLIs) and proprietary-tainted
+# lineages remain permanently non-trainable regardless of rules below.
+provenance:
+  # Custom fine-tunes or newly released permissive open-weight models on local servers.
+  # License must be "Apache-2.0", "MIT", or "CC0-1.0".
+  # Example:
+  #   - pattern: "my-org/custom-coder*"
+  #     license: "Apache-2.0"
+  trainable_models: []
+  restricted_models: []

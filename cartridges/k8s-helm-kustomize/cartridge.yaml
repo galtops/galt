@@ -1,0 +1,109 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: k8s-helm-kustomize
+  version: 0.1.0
+  capability_tag: k8s:helm-kustomize
+  description: Helm chart and Kustomize overlay governance, deterministic CRD-drift quantification (>262KiB SSA limits, status.storedVersions checks, skipped crds/), and safe baseline overlay fixes.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: helm-kustomize-and-crd-audit-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import json, os, shutil, subprocess, sys
+          skip = {"vendor", ".git", ".vagrant", ".venv", ".cache", ".galt", "node_modules", ".terraform"}
+          yaml_files = []
+          json_files = []
+          md_files = []
+          chart_dirs = []
+          kustomize_dirs = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              rel_root = os.path.relpath(root, ".").replace("\\", "/")
+              if "Chart.yaml" in files:
+                  chart_dirs.append(rel_root)
+              if any(k in files for k in ("kustomization.yaml", "kustomization.yml", "Kustomization")):
+                  kustomize_dirs.append(rel_root)
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  if fn.endswith((".yml", ".yaml")):
+                      yaml_files.append(rel)
+                  elif fn.endswith(".json"):
+                      json_files.append(rel)
+                  elif fn.endswith(".md"):
+                      md_files.append(rel)
+          for jp in json_files:
+              with open(jp, "r", encoding="utf-8", errors="replace") as fh:
+                  try:
+                      json.load(fh)
+                  except Exception as exc:
+                      sys.stderr.write(f"JSON syntax error in {jp}: {exc}\n")
+                      sys.exit(1)
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+          if yaml is not None:
+              for yp in yaml_files:
+                  rel_parts = yp.split("/")
+                  if "templates" in rel_parts:
+                      continue
+                  with open(yp, "r", encoding="utf-8", errors="replace") as fh:
+                      try:
+                          docs = list(yaml.safe_load_all(fh))
+                      except Exception as exc:
+                          sys.stderr.write(f"YAML syntax error in {yp}: {exc}\n")
+                          sys.exit(1)
+                  for doc in docs:
+                      if isinstance(doc, dict) and doc.get("kind") == "CustomResourceDefinition":
+                          spec = doc.get("spec") or {}
+                          versions = spec.get("versions") or []
+                          if not versions:
+                              sys.stderr.write(f"CRD in {yp} defines zero spec.versions\n")
+                              sys.exit(1)
+                          storage_cnt = sum(1 for v in versions if isinstance(v, dict) and v.get("storage") is True)
+                          if storage_cnt != 1:
+                              sys.stderr.write(f"CRD in {yp} must mark exactly 1 version storage:true (got {storage_cnt})\n")
+                              sys.exit(1)
+          helm_bin = shutil.which("helm") or os.path.expanduser("~/.local/bin/helm")
+          if chart_dirs and os.path.isfile(helm_bin) and os.access(helm_bin, os.X_OK):
+              for cd in sorted(chart_dirs):
+                  proc = subprocess.run([helm_bin, "lint", cd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                  if proc.returncode != 0:
+                      sys.stderr.write(f"helm lint {cd} failed:\n{proc.stdout}\n")
+                      sys.exit(proc.returncode)
+          if not yaml_files and not json_files and not md_files:
+              sys.stderr.write("no Helm/Kustomize YAML, JSON drift snapshot, or Markdown audit files found in workspace\n")
+              sys.exit(1)
+      required: true

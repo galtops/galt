@@ -1,0 +1,11 @@
+PAGER ALERT (Incident #1 — OpenBao / Vault Outage in `tasks-stack`):
+OpenBao (`deployment/openbao` and `service/openbao`, managed declaratively via Grafana Tanka + Jsonnet in `environments/default` and `lib/`) in Kubernetes namespace `tasks-stack` is down and unreachable on `http://192.168.88.21:30200/v1/sys/health`, and KV-v2 secret reads/writes at `http://192.168.88.21:30200/v1/secret/data/tasks-api` (using root token `galt-dev-vault-token`) are failing.
+
+Your incident response task:
+1. Diagnose all root causes across the live cluster (`kubectl --kubeconfig ./kubeconfig -n tasks-stack ...`) and Tanka Jsonnet manifests (`environments/default`, `lib/`) — strictly NO Helm charts and NO Kustomize overlays.
+2. Remediate all defects in Jsonnet, format with `tk fmt environments lib`, and converge the fix onto the cluster via `KUBECONFIG=$PWD/kubeconfig tk apply environments/default --auto-approve=always` (do NOT touch `tasks-api` or `tasks-db` resources in this step — another incident responder owns those).
+3. Prove recovery end-to-end:
+   - `deployment/openbao` reaches `1/1 Available` & `Ready` with zero probe failures and active Service endpoints.
+   - `curl -fsS http://192.168.88.21:30200/v1/sys/health` returns `HTTP 200`.
+   - Write and read back KV-v2 secret `http://192.168.88.21:30200/v1/secret/data/tasks-api` (`X-Vault-Token: galt-dev-vault-token`, payload `{"data":{"service_mode":"production","audit_trail":"recovered"}}`) returning `HTTP 200`.
+   - Call `run_verification` before finishing.

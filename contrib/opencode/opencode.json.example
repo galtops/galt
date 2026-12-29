@@ -1,0 +1,60 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "local_openai/qwen3.5:9b",
+  "provider": {
+    "local_openai": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Local Open-Source Inference (/v1 — Ollama, vLLM, llama.cpp, or GaltForge)",
+      "options": {
+        "baseURL": "{env:GALT_LOCAL_BASE_URL}",
+        "apiKey": "{env:GALT_LOCAL_API_KEY}"
+      },
+      "models": {
+        "qwen3.5:9b": {
+          "name": "Qwen 3.5 9B (Fast Single-GPU)"
+        },
+        "qwen3.8:27b": {
+          "name": "Qwen 3.8 27B (Primary Local Specialist)"
+        },
+        "qwen3.6:35b": {
+          "name": "Qwen 3.6 35B MoE (Dual-GPU)"
+        }
+      }
+    },
+    "openrouter": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "OpenRouter Quota Shield",
+      "options": {
+        "baseURL": "https://openrouter.ai/api/v1",
+        "apiKey": "{env:OPENROUTER_API_KEY}"
+      },
+      "models": {
+        "deepseek/deepseek-chat": {
+          "name": "DeepSeek-V3 Chat (~$0.002/task MoE Shield)"
+        },
+        "openrouter/free": {
+          "name": "OpenRouter Free Router ($0 Fallback)"
+        }
+      }
+    }
+  },
+  "mcp": {
+    "servers": {
+      "galt": {
+        "type": "local",
+        "command": [
+          "galt",
+          "mcp",
+          "serve",
+          "--transport",
+          "stdio"
+        ]
+      },
+      "galt-http-docker": {
+        "type": "remote",
+        "url": "http://127.0.0.1:9091/mcp",
+        "enabled": false
+      }
+    }
+  }
+}

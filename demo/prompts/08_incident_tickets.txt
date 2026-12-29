@@ -1,0 +1,7 @@
+Close out the on-call SRE shift for this workspace by inspecting the remediated files (`roles/`, `lib/vault.libsonnet`, `lib/api.libsonnet`, `environments/default/main.jsonnet`, `api/handlers.go`, `mise.toml`) and running read-only live health checks against the cluster (`kubectl --kubeconfig ./kubeconfig get nodes`, `kubectl --kubeconfig ./kubeconfig -n tasks-stack get cluster,deploy,pods,svc,ep`, OpenBao `http://192.168.88.21:30200/v1/sys/health`, and `tasks-api` `http://192.168.88.21:30080/readyz` + `/api/v1/tasks`).
+
+Write two shift-closure deliverables at the workspace root:
+1. `incident_tickets.json` — valid `jq`-verified JSON array of mock SRE/Jira incident tickets covering the outages resolved today (`ticket_id`, `title`, `severity`, `status`, `affected_services`, `symptoms_observed`, `root_causes`, `corrective_actions`, `files_modified`, `data_preservation_verification`, `live_endpoint_verification`, and `follow_up_prevention`).
+2. `INCIDENT_TICKETS.txt` — clean, terminal-readable plain-text mock ticket report mirroring `incident_tickets.json`.
+
+Do not mutate any cluster or database state — validate `jq . incident_tickets.json >/dev/null` and call `run_verification` before finishing.
