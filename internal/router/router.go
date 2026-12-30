@@ -875,19 +875,19 @@ func (r *Router) RouteAndRun(ctx context.Context, req RunRequest) (RunResult, er
 				canEscalate = plan.Cartridge.EscalationAllowed() && hasNextEscalation
 			}
 		}
-		if !canEscalate || errors.Is(execErr, context.Canceled) || errors.Is(execErr, verify.ErrSandboxUnsupported) {
+		if !canEscalate || ctx.Err() != nil || errors.Is(execErr, context.Canceled) || errors.Is(execErr, verify.ErrSandboxUnsupported) {
 			var partialAttempts []AttemptSummary
 			if initialAttempt.Execution.ID != "" {
 				partialAttempts = []AttemptSummary{initialAttempt}
 			}
-			if req.EscalateToHumanOnExhaustion && req.HumanEscalator != nil &&
+			if ctx.Err() == nil && req.EscalateToHumanOnExhaustion && req.HumanEscalator != nil &&
 				!errors.Is(execErr, context.Canceled) && !errors.Is(execErr, verify.ErrSandboxUnsupported) {
 				return r.handleHumanTierExhaustion(
 					ctx, plan, req, hints, hintIDs, partialAttempts,
 					initialAttempt.Execution.ID, trimRouterExcerpt(execErr.Error(), 500), execErr,
 				)
 			}
-			return RunResult{Plan: plan, Attempts: partialAttempts}, execErr
+			return RunResult{Plan: plan, Final: initialAttempt, Attempts: partialAttempts}, execErr
 		}
 		// Reuse any failed execution row already persisted by executeAttempt (e.g.
 		// proprietary metered turns), or record the failed initial attempt with
@@ -899,7 +899,8 @@ func (r *Router) RouteAndRun(ctx context.Context, req RunRequest) (RunResult, er
 			if req.ForceCommercialTaint || commRef != "" {
 				effLic = provenance.LicenseGaltOpsCommercial
 			}
-			failedExec, recErr := r.st.RecordExecution(ctx, store.ExecutionRecord{
+			recCtx, cancelRec := detachedRecordCtx(ctx)
+			failedExec, recErr := r.st.RecordExecution(recCtx, store.ExecutionRecord{
 				ParentExecutionID:      baseParentID,
 				ProprietaryLineage:     req.ForceProprietaryTaint || plan.SelectedProvider.TOSClass == provenance.TOSProprietary,
 				ProjectName:            r.projectName,
@@ -917,6 +918,7 @@ func (r *Router) RouteAndRun(ctx context.Context, req RunRequest) (RunResult, er
 				FailureExcerpt:         trimRouterExcerpt(execErr.Error(), 500),
 				CreatedAt:              r.nowFunc().UTC(),
 			})
+			cancelRec()
 			if recErr != nil {
 				return RunResult{Plan: plan}, fmt.Errorf("record failed %s execution before escalation: %w (cause: %v)", tier, recErr, execErr)
 			}
@@ -1256,7 +1258,8 @@ func (r *Router) executeAttempt(
 				mName = model
 			}
 			var partial AttemptSummary
-			rec, recErr := r.st.RecordExecution(ctx, store.ExecutionRecord{
+			recCtx, cancelRec := detachedRecordCtx(ctx)
+			rec, recErr := r.st.RecordExecution(recCtx, store.ExecutionRecord{
 				ParentExecutionID:     parentExecID,
 				ProprietaryLineage:    true,
 				ProjectName:           r.projectName,
@@ -1278,6 +1281,7 @@ func (r *Router) executeAttempt(
 				FailureExcerpt:        trimRouterExcerpt(err.Error(), 500),
 				CreatedAt:             r.nowFunc().UTC(),
 			})
+			cancelRec()
 			if recErr == nil {
 				partial = AttemptSummary{
 					ProviderID: prov.ID,
@@ -1421,7 +1425,8 @@ func (r *Router) executeAttempt(
 					if mName == "" {
 						mName = model
 					}
-					rec, recErr := r.st.RecordExecution(ctx, store.ExecutionRecord{
+					recCtx, cancelRec := detachedRecordCtx(ctx)
+					rec, recErr := r.st.RecordExecution(recCtx, store.ExecutionRecord{
 						ParentExecutionID:     parentExecID,
 						ProprietaryLineage:    req.ForceProprietaryTaint,
 						ProjectName:           r.projectName,
@@ -1443,6 +1448,7 @@ func (r *Router) executeAttempt(
 						FailureExcerpt:        trimRouterExcerpt(err.Error(), 500),
 						CreatedAt:             r.nowFunc().UTC(),
 					})
+					cancelRec()
 					if recErr != nil && loopRes.TotalUsage.EstCostUSD > 0 {
 						return AttemptSummary{}, errors.Join(
 							fmt.Errorf("agent loop via %q: %w", prov.ID, err),
@@ -1765,6 +1771,13 @@ func firstNonEmpty(a, b string) string {
 		return a
 	}
 	return b
+}
+
+func detachedRecordCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil || parent.Err() != nil {
+		return context.WithTimeout(context.Background(), 3*time.Second)
+	}
+	return context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
 }
 
 func (r *Router) makeSubagentRunner(

@@ -185,7 +185,11 @@ Usage:
   %s critic <status|run> [--limit 5] [--model <tag>] [--sandbox none|docker|podman]
   %s export training --out <dir> [--format chatml|sharegpt|dpo] [--tag <capability_tag>]
 
-Base Cartridges (Apache-2.0): ops:containers, ops:linux, iac:opentofu, config:ansible, k8s:tanka, k8s:helm-kustomize, sec:vault, ops:mise, arch:diagrams (+ lang:go, lang:python, lang:rust)
+Base Cartridges (24 Apache-2.0):
+  Discovery & FinOps: discover:infra, discover:network, finops:budget
+  Multi-Cloud & IaC:  iac:opentofu, cloud:aws, cloud:gcp, cloud:azure, cloud:cloudflare, cloud:digitalocean
+  Ops, K8s & Sec:     ops:containers, ops:linux, config:ansible, k8s:tanka, k8s:helm-kustomize, sec:vault, ops:mise
+  Obs, Triage, DB/CI: obs:stack, triage:alerts, db:postgres, cicd:pipelines, arch:diagrams (+ lang:go, lang:python, lang:rust)
 `,
 		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,
 		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,

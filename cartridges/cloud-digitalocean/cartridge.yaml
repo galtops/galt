@@ -1,0 +1,95 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: cloud-digitalocean
+  version: 0.1.0
+  capability_tag: cloud:digitalocean
+  description: DigitalOcean lean production specialist (VPC, Cloud Firewalls, Droplets, DOKS Kubernetes, Managed PostgreSQL/Valkey, Spaces S3, App Platform, and OpenTofu) for predictable-budget launches.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: digitalocean-opentofu-firewall-and-appspec-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import json, os, re, shutil, subprocess, sys
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform", ".galt"}
+          tf_files, yaml_files, json_files = [], [], []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  low = fn.lower()
+                  if low.endswith((".tf", ".hcl")):
+                      tf_files.append(rel)
+                  elif low.endswith((".yaml", ".yml")):
+                      yaml_files.append(rel)
+                  elif low.endswith(".json"):
+                      json_files.append(rel)
+          if not tf_files and not yaml_files and not json_files:
+              sys.stderr.write("no DigitalOcean OpenTofu (.tf), App Platform (.yaml), or JSON files found\n")
+              sys.exit(1)
+          do_tok_re = re.compile(r"do[po]_v1_[a-f0-9]{64}")
+          for p in tf_files + yaml_files + json_files:
+              with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                  txt = fh.read()
+              if do_tok_re.search(txt):
+                  sys.stderr.write(f"{p}: hardcoded DigitalOcean API/OAuth token (dop_v1_/doo_v1_) forbidden\n")
+                  sys.exit(1)
+          for tfp in tf_files:
+              with open(tfp, "r", encoding="utf-8", errors="replace") as fh:
+                  txt = fh.read()
+              if "# galt:allow-public-mgmt" not in txt:
+                  for blk in re.findall(r"\{[^{}]*\}", txt):
+                      if "0.0.0.0/0" in blk and re.search(r'port_range\s*=\s*"(?:22|5432|3306|6379|25060)"', blk):
+                          sys.stderr.write(f"{tfp}: DigitalOcean Cloud Firewall exposes sensitive port (22/5432/3306/6379/25060) to 0.0.0.0/0\n")
+                          sys.exit(1)
+          if yaml is not None:
+              for yp in yaml_files:
+                  with open(yp, "r", encoding="utf-8", errors="replace") as fh:
+                      try:
+                          list(yaml.safe_load_all(fh))
+                      except Exception as exc:
+                          sys.stderr.write(f"invalid YAML in {yp}: {exc}\n")
+                          sys.exit(1)
+          tofu_bin = shutil.which("tofu") or os.path.expanduser("~/.local/share/mise/shims/tofu")
+          tf_only = [p for p in tf_files if p.endswith(".tf")]
+          if tf_only and os.path.isfile(tofu_bin) and os.access(tofu_bin, os.X_OK):
+              proc = subprocess.run([tofu_bin, "fmt", "-check", "-diff", "-recursive"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              if proc.returncode != 0:
+                  sys.stderr.write(f"tofu fmt -check failed:\n{proc.stdout}\n")
+                  sys.exit(proc.returncode)
+      required: true

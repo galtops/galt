@@ -720,7 +720,42 @@ func maybeFormatGoSource(targetPath string, src []byte) []byte {
 	if strings.HasSuffix(low, ".jsonnet") || strings.HasSuffix(low, ".libsonnet") {
 		return maybeFormatJsonnetSource(src)
 	}
+	if strings.HasSuffix(low, ".tf") || strings.HasSuffix(low, ".tfvars") {
+		return maybeFormatHCLSource(src)
+	}
 	return src
+}
+
+func maybeFormatHCLSource(src []byte) []byte {
+	if len(src) == 0 || len(src) > maxEditFileBytes {
+		return src
+	}
+	tofuBin, err := exec.LookPath("tofu")
+	if err != nil || tofuBin == "" {
+		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
+			for _, cand := range []string{
+				filepath.Join(home, ".local", "share", "mise", "shims", "tofu"),
+				filepath.Join(home, ".local", "bin", "tofu"),
+			} {
+				if fi, sErr := os.Stat(cand); sErr == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+					tofuBin = cand
+					break
+				}
+			}
+		}
+	}
+	if tofuBin == "" {
+		return src
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, tofuBin, "fmt", "-")
+	cmd.Stdin = bytes.NewReader(src)
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return src
+	}
+	return out
 }
 
 func maybeFormatJsonnetSource(src []byte) []byte {
@@ -1009,6 +1044,10 @@ func (w *WorkspaceTools) execSearchText(rawArgs string) (string, error) {
 	singleFileOnly := false
 	walkDisk := true
 	if sp := strings.TrimSpace(args.Subpath); sp != "" && sp != "." {
+		if pruner.IsSensitiveCredentialPath(sp) {
+			w.sensitiveReadsBlocked.Add(1)
+			return fmt.Sprintf("[REDACTED_CREDENTIAL_FILE: direct search of %q is blocked by secret-protection policy]", filepath.Base(sp)), nil
+		}
 		if _, lexErr := w.validateRelativeLexical(sp); lexErr != nil {
 			return "", lexErr
 		}

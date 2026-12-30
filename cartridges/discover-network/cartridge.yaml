@@ -1,0 +1,106 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: discover-network
+  version: 0.1.0
+  capability_tag: discover:network
+  description: Network topology, RFC1918/IPv6 CIDR overlap, routing/NAT, DNS/TLS, firewall, and exposed-port discovery specialist.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: network-cidr-and-topology-audit-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import ipaddress, json, os, sys
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform", ".galt"}
+          json_files, yaml_files, md_files = [], [], []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  low = fn.lower()
+                  if low.endswith(".json"):
+                      json_files.append(rel)
+                  elif low.endswith((".yaml", ".yml")):
+                      yaml_files.append(rel)
+                  elif low.endswith((".md", ".mmd", ".d2")):
+                      md_files.append(rel)
+          if not json_files and not yaml_files and not md_files:
+              sys.stderr.write("no network discovery JSON/YAML/Markdown/Diagram artifact found in workspace\n")
+              sys.exit(1)
+          def extract_cidr_strings(items):
+              out = []
+              if isinstance(items, dict):
+                  for v in items.values():
+                      out.extend(extract_cidr_strings([v]))
+                  return out
+              for raw in (items or []):
+                  if isinstance(raw, dict):
+                      for k in ("cidr", "subnet", "prefix", "ip_cidr_range"):
+                          if k in raw and raw[k]:
+                              out.append(str(raw[k]).strip())
+                              break
+                      if isinstance(raw.get("cidrs"), list):
+                          out.extend(str(c).strip() for c in raw["cidrs"] if c)
+                  elif raw is not None:
+                      out.append(str(raw).strip())
+              return out
+          def check_cidrs(cidrs, src):
+              nets = []
+              for raw in extract_cidr_strings(cidrs):
+                  try:
+                      n = ipaddress.ip_network(raw, strict=False)
+                  except ValueError as exc:
+                      sys.stderr.write(f"{src}: invalid CIDR {raw!r}: {exc}\n")
+                      sys.exit(1)
+                  nets.append(n)
+              return nets
+          for jp in json_files:
+              with open(jp, "r", encoding="utf-8", errors="replace") as fh:
+                  try:
+                      doc = json.load(fh)
+                  except Exception as exc:
+                      sys.stderr.write(f"invalid JSON in {jp}: {exc}\n")
+                      sys.exit(1)
+              if isinstance(doc, dict):
+                  for net_obj in doc.get("networks") or []:
+                      if isinstance(net_obj, dict) and "cidrs" in net_obj:
+                          check_cidrs(net_obj.get("cidrs") or [], jp)
+                  if "allocated_subnets" in doc and isinstance(doc["allocated_subnets"], (list, dict)):
+                      nets = check_cidrs(doc["allocated_subnets"], jp)
+                      for i in range(len(nets)):
+                          for j in range(i + 1, len(nets)):
+                              if nets[i].version == nets[j].version and nets[i].overlaps(nets[j]):
+                                  sys.stderr.write(f"{jp}: overlapping allocated_subnets {nets[i]} and {nets[j]}\n")
+                                  sys.exit(1)
+      required: true

@@ -37,7 +37,7 @@ verification:
   sandbox: none
   commands:
     - name: tofu-fmt-check
-      cmd: ["tofu", "fmt", "-check", "-recursive"]
+      cmd: ["tofu", "fmt", "-check", "-diff", "-recursive"]
       required: true
     - name: tofu-validate
       cmd:

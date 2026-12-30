@@ -1,0 +1,106 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: cloud-aws
+  version: 0.1.0
+  capability_tag: cloud:aws
+  description: Amazon Web Services architecture, least-privilege IAM/IRSA/Pod Identity, VPC/Endpoints, EKS/ECS, RDS, S3/KMS, and OpenTofu specialist.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: aws-opentofu-iam-and-network-guardrail-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import json, os, re, shutil, subprocess, sys
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform", ".galt"}
+          tf_files, json_files, yaml_files = [], [], []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  low = fn.lower()
+                  if low.endswith((".tf", ".hcl")):
+                      tf_files.append(rel)
+                  elif low.endswith(".json"):
+                      json_files.append(rel)
+                  elif low.endswith((".yaml", ".yml")):
+                      yaml_files.append(rel)
+          if not tf_files and not json_files and not yaml_files:
+              sys.stderr.write("no AWS OpenTofu (.tf/.hcl), IAM JSON (.json), or manifest (.yaml) files found\n")
+              sys.exit(1)
+          akia_re = re.compile(r"AKIA[0-9A-Z]{16}")
+          leaf_blocks_re = re.compile(r"\{[^{}]*\}")
+          sensitive_port_re = re.compile(r"(?:from_port|to_port)\s*=\s*(?:22|3389|5432|3306|6379|2379)\b")
+          for tfp in tf_files:
+              with open(tfp, "r", encoding="utf-8", errors="replace") as fh:
+                  txt = fh.read()
+              if akia_re.search(txt):
+                  sys.stderr.write(f"{tfp}: hardcoded AWS AKIA access key forbidden\n")
+                  sys.exit(1)
+              if "# galt:allow-public-mgmt" not in txt:
+                  for blk in leaf_blocks_re.findall(txt):
+                      if "0.0.0.0/0" in blk and sensitive_port_re.search(blk):
+                          sys.stderr.write(f"{tfp}: unrestricted 0.0.0.0/0 ingress on sensitive management/DB port (22/3389/5432/3306/6379/2379)\n")
+                          sys.exit(1)
+              if "# galt:allow-admin" not in txt:
+                  for blk in leaf_blocks_re.findall(txt):
+                      if re.search(r'actions\s*=\s*\[\s*"\*"\s*\]', blk) and re.search(r'resources\s*=\s*\[\s*"\*"\s*\]', blk):
+                          sys.stderr.write(f"{tfp}: wildcard IAM Admin policy (actions=[\"*\"] + resources=[\"*\"] in same statement) rejected\n")
+                          sys.exit(1)
+          for jp in json_files:
+              with open(jp, "r", encoding="utf-8", errors="replace") as fh:
+                  try:
+                      doc = json.load(fh)
+                  except Exception as exc:
+                      sys.stderr.write(f"invalid JSON in {jp}: {exc}\n")
+                      sys.exit(1)
+              if isinstance(doc, dict) and isinstance(doc.get("Statement"), list):
+                  for stmt in doc["Statement"]:
+                      if not isinstance(stmt, dict) or stmt.get("Effect") != "Allow":
+                          continue
+                      act = stmt.get("Action")
+                      res = stmt.get("Resource")
+                      acts = [act] if isinstance(act, str) else (act or [])
+                      ress = [res] if isinstance(res, str) else (res or [])
+                      if "*" in acts and "*" in ress:
+                          sys.stderr.write(f"{jp}: IAM Statement grants Allow Action='*' on Resource='*' (violates least privilege)\n")
+                          sys.exit(1)
+          tofu_bin = shutil.which("tofu") or os.path.expanduser("~/.local/share/mise/shims/tofu")
+          if tf_files and os.path.isfile(tofu_bin) and os.access(tofu_bin, os.X_OK):
+              tf_only = [p for p in tf_files if p.endswith(".tf")]
+              if tf_only:
+                  proc = subprocess.run([tofu_bin, "fmt", "-check", "-diff", "-recursive"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                  if proc.returncode != 0:
+                      sys.stderr.write(f"tofu fmt -check failed (format HCL cleanly with 2-space alignment):\n{proc.stdout}\n")
+                      sys.exit(proc.returncode)
+      required: true

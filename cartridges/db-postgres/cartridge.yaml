@@ -1,0 +1,112 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: db-postgres
+  version: 0.1.0
+  capability_tag: db:postgres
+  description: Production PostgreSQL 15-17 specialist covering CloudNativePG, Patroni/Consul HA, hardware-tuned postgresql.conf, SCRAM-SHA-256 pg_hba.conf, PgBouncer, PITR backups, and zero-downtime SQL migrations.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: postgres-sql-hba-conf-and-cnpg-guardrail-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import json, os, re, sys
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform", ".galt"}
+          sql_files, hba_files, conf_files, yaml_files = [], [], [], []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  low = fn.lower()
+                  if low.endswith(".sql"):
+                      sql_files.append(rel)
+                  elif "pg_hba" in low and low.endswith(".conf"):
+                      hba_files.append(rel)
+                  elif low.endswith((".conf", ".ini")):
+                      conf_files.append(rel)
+                  elif low.endswith((".yaml", ".yml")):
+                      yaml_files.append(rel)
+          if not sql_files and not hba_files and not conf_files and not yaml_files:
+              sys.stderr.write("no PostgreSQL (.sql, pg_hba.conf, postgresql.conf, or CNPG/Patroni .yaml) files found\n")
+              sys.exit(1)
+          for hb in hba_files:
+              with open(hb, "r", encoding="utf-8", errors="replace") as fh:
+                  for lineno, raw in enumerate(fh, 1):
+                      line = raw.split("#", 1)[0].strip()
+                      if not line:
+                          continue
+                      toks = line.split()
+                      if toks[0] in ("host", "hostssl", "hostnossl"):
+                          if toks[0] == "hostnossl":
+                              sys.stderr.write(f"{hb}:{lineno}: hostnossl forbidden in production pg_hba.conf (require hostssl)\n")
+                              sys.exit(1)
+                          method = toks[-1].lower()
+                          if method in ("trust", "password", "md5"):
+                              sys.stderr.write(f"{hb}:{lineno}: insecure auth method '{method}' on network connection (require scram-sha-256 or cert)\n")
+                              sys.exit(1)
+          for sp in sql_files:
+              with open(sp, "r", encoding="utf-8", errors="replace") as fh:
+                  txt = fh.read()
+              if "-- galt:allow-destructive" not in txt and re.search(r"(?i)\b(?:DROP\s+DATABASE|TRUNCATE\s+TABLE)\b", txt):
+                  sys.stderr.write(f"{sp}: unguarded DROP DATABASE or TRUNCATE TABLE rejected\n")
+                  sys.exit(1)
+              no_comments = re.sub(r"--[^\n]*", "", txt)
+              if re.search(r"(?is)\bEXISTS\s*\(\s*FROM\b", no_comments):
+                  sys.stderr.write(f"{sp}: invalid SQL syntax 'EXISTS (FROM ...)' — PostgreSQL requires 'EXISTS (SELECT 1 FROM ...)'\n")
+                  sys.exit(1)
+              if re.search(r"(?i)\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\b", no_comments) and re.search(r"(?im)^\s*BEGIN\s*;", no_comments):
+                  sys.stderr.write(f"{sp}: CREATE INDEX CONCURRENTLY cannot run inside an explicit BEGIN; ... COMMIT; transaction block\n")
+                  sys.exit(1)
+              if no_comments.count("$$") % 2 != 0:
+                  sys.stderr.write(f"{sp}: unbalanced $$ dollar-quoted block\n")
+                  sys.exit(1)
+          if yaml is not None:
+              for yp in yaml_files:
+                  with open(yp, "r", encoding="utf-8", errors="replace") as fh:
+                      try:
+                          docs = list(yaml.safe_load_all(fh))
+                      except Exception as exc:
+                          sys.stderr.write(f"invalid YAML in {yp}: {exc}\n")
+                          sys.exit(1)
+                  for doc in docs:
+                      if isinstance(doc, dict) and doc.get("apiVersion", "").startswith("postgresql.cnpg.io/") and doc.get("kind") == "Cluster":
+                          spec = doc.get("spec") or {}
+                          if int(spec.get("instances", 0)) < 1 or not (spec.get("storage") or {}).get("size"):
+                              sys.stderr.write(f"{yp}: CloudNativePG Cluster requires spec.instances >= 1 and spec.storage.size\n")
+                              sys.exit(1)
+      required: true

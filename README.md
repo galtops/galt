@@ -4,7 +4,7 @@
 
 ## Mission & Local-First Ops Architecture
 - **Shadow-Mode-First Ops Operator & Earned Autonomy (`--mode shadow` -> `--auto-approve-verified`):** Pulls workspace logs/configs, deterministically skeletonizes AST/diff noise, applies **deterministic pre-flight and tool-layer credential pattern redaction** (`[REDACTED_*]`) plus **sensitive credential-file read blocking** (`.env`, SSH/TLS private keys, `kubeconfig`, `cartridge.key`, `.aws/credentials`), pre-verifies edits inside an isolated `ShadowOverlay` snapshot (`0` bytes modified on disk), pauses at **`Decision [APPROVE / REJECT / ESCALATE]:`** (or auto-approves strictly on high-confidence verified recipe hits via `--auto-approve-verified`), and snapshots an atomic filesystem-only rollback checkpoint before flushing (`galt undo`).
-- **12 Base Cartridges (Apache-2.0) + Unlimited Local Recipe Compounding:** `galt init` ships with 12 **Base Cartridges** (**`ops:containers`**, **`ops:linux`**, **`iac:opentofu`**, **`config:ansible`**, **`k8s:tanka`**, **`k8s:helm-kustomize`**, **`sec:vault`**, **`ops:mise`**, **`arch:diagrams`**, **`lang:go`**, **`lang:python`**, **`lang:rust`**) providing Day-1 domain routing, deterministic verification & drift guards, **2–5 clean-room starter recipes each** for routine fixes (`Cached recipe -> <cartridge>/<slug>`), and **unlimited local compounding** of your team's own verified fixes (`clean_room: true`, `trainable: true`). Complex stateful workflows—such as **Zero-Deletion Operator Migration Packs** (CloudNativePG, GitHub ARC, cert-manager, Prometheus, OpenBao) and **HA Quorum / Split-Brain Failover / CIS Hardening Packs**—ship separately as **Pro Production & Migration Cartridges** (Commercial `.cartridge.enc`, Early Access / Design-Partner Preview).
+- **24 Base Cartridges (Apache-2.0) + Unlimited Local Recipe Compounding:** `galt init` ships with 24 **Base Cartridges** across core systems/IaC (**`ops:containers`**, **`ops:linux`**, **`iac:opentofu`**, **`config:ansible`**, **`k8s:tanka`**, **`k8s:helm-kustomize`**, **`sec:vault`**, **`ops:mise`**, **`arch:diagrams`**, **`lang:go`**, **`lang:python`**, **`lang:rust`**) and full-lifecycle infrastructure discovery, FinOps, multi-cloud, observability, alert triage, database, and CI/CD domains (**`discover:infra`**, **`discover:network`**, **`finops:budget`**, **`cloud:aws`**, **`cloud:gcp`**, **`cloud:azure`**, **`cloud:cloudflare`**, **`cloud:digitalocean`**, **`obs:stack`**, **`triage:alerts`**, **`db:postgres`**, **`cicd:pipelines`**) — providing Day-1 domain routing, deterministic verification & drift guards, **90+ clean-room starter recipes** for routine fixes (`Cached recipe -> <cartridge>/<slug>`), typed cross-Cartridge discovery/budget chaining (`--emit-facts`, `--facts`, `--constraints`), and **unlimited local compounding** of your team's own verified fixes (`clean_room: true`, `trainable: true`). Complex stateful workflows—such as **Zero-Deletion Operator Migration Packs** (CloudNativePG, GitHub ARC, cert-manager, Prometheus, OpenBao) and **HA Quorum / Split-Brain Failover / CIS Hardening Packs**—ship separately as **Pro Production & Migration Cartridges** (Commercial `.cartridge.enc`, Early Access / Design-Partner Preview).
 - **Vendor-Agnostic Open-Source Inference + 3-Tier Commercial Policy (`commercial_mode`):**
   - **External / Team / Commercial Posture (`galt init --commercial` -> `commercial_mode: true` / `$GALT_COMMERCIAL_MODE=1`):**
     1. **Tier 1 — Local / OSS Inference (Default):** Standardized `/v1/*` self-hosted runtimes (**Ollama**, **vLLM**, **llama.cpp `llama-server`**, **SGLang**, **LM Studio**, **LocalAI**, **LiteLLM**), with **GaltForge** recommended as our ensured full-feature companion runtime (`GALTFORGE_BASE_URL` / `GALTFORGE_API_KEY` — 0-VRAM `/v1/tokenizer` oracle, deterministic KV-cache prefixing, dual-GPU auto-leasing, local vision PII containment, ComfyUI images, and `/mcp` ops tools) without ever enforcing vendor lock-in.
@@ -25,9 +25,10 @@ mise run build
 ./bin/galt version --json
 mise run verify
 
-# 2. Initialize ~/.config/galt (auto-seeds all 12 Cartridges & 40+ clean-room starter recipes!)
+# 2. Initialize ~/.config/galt (auto-seeds all 24 Base Cartridges & 90+ clean-room starter recipes!)
 #    External/team/commercial users: pass `--commercial` to enforce BYOK + OSS inference only.
 ./bin/galt init
+./bin/galt doctor
 ./bin/galt providers list
 ./bin/galt providers capabilities
 ./bin/galt cartridge list
@@ -44,6 +45,14 @@ mise run verify
 ./bin/galt run --mode shadow --tag ops:containers --prompt "Harden compose service and add healthcheck" --work-dir /path/to/stack --verify --capture-recipe
 ./bin/galt undo --list
 ./bin/galt undo --work-dir /path/to/stack
+
+# 6. Read-only discovery -> FinOps budget -> Solution chaining & stateless CI/CD SARIF/JUnit gates
+./bin/galt run --tag discover:infra --shell readonly --work-dir /path/to/stack --emit-facts ./infra-facts.json --prompt "Audit hosts, workloads, and risks"
+./bin/galt run --ci --timeout 5m --tag cloud:aws --facts ./infra-facts.json --constraints ./budget.yaml --mode shadow --work-dir /path/to/iac --output sarif --report-out ./galt.sarif.json --diff-out ./galt.patch --prompt "Audit IAM, SG ingress, and S3 lifecycle drift"
+
+# 7. Consent-first diagnostic feedback (always dry-run inspectable, zero auto-upload) & opt-in anonymized telemetry (`off` by default)
+./bin/galt feedback submit --last --dry-run
+./bin/galt telemetry status
 
 # 7. Deterministic engineering diagrams (Mermaid/D2/Graphviz/SVG -> SVG & PNG) & generative images
 ./bin/galt diagram render --file docs/api.mmd -o docs/api.svg --format both
@@ -78,5 +87,4 @@ mise run verify
 - **[Phase 4 Deep Dive: Clean-Room QLoRA, GGUF LoRA Internals, REPL Design & Neovim Lua](docs/PHASE4_QLORA_TUI_AND_EDITOR_DEEP_DIVE.md)** — 4-bit NF4 QLoRA math & `bfloat16` Blackwell/Ada scaling, completion-only `-100` loss masking, binary GGUF v2/v3 header & `llama-server` `/lora-adapters` hot-swapping, 4-tier Quota-Shield economics, `bufio.Reader` REPL stream separation, and non-blocking Neovim `vim.system` + `vim.schedule` event-loop architecture.
 - **[Operator, Cartridge Authoring & External Agent Integration Guide](docs/OPERATOR_AND_INTEGRATION_GUIDE.md)** — Practical CLI reference, OpenCode / Goose / Hermes / Claude / Cursor MCP integration configs, clean-host Dockerized OSS agent E2E testing (`mise run e2e-oss`), custom Cartridge authoring & packaging, and hard-capped OpenRouter setup.
 - **[ADR-001: Clean-Room Provenance](docs/architecture/ADR-001-clean-room-provenance.md)** — Three-layer IP & license enforcement specification.
-- **[Proprietary Commercial Cartridge Protection Spec (v2.1)](docs/PROPRIETARY_CARTRIDGE_PROTECTION.md)** — Per-customer X25519 `.cartridge.enc` v2 wire format, plaintext Ed25519-signed `verification.commands`, multi-key rotation keyring, embedder-agnostic in-RAM retrieval, and `GaltOps-Commercial` ADR-001 taint isolation.
-- **[Milestone & Verification Status](PLAN_STATUS.md)** — Phase 1, Phase 2, Phase 3 & Phase 4 completion and audit log.
+- **[Project Roadmap](ROADMAP.md)** & **[Open-Core Governance](GOVERNANCE.md)** — Release milestones, Cartridge tier boundaries, and contribution model.

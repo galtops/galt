@@ -1,0 +1,128 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: obs-stack
+  version: 0.1.0
+  capability_tag: obs:stack
+  description: Budget-aware Observability & SLO specialist (Prometheus, VictoriaMetrics, Grafana, Loki, OpenSearch, Alertmanager, OpenTelemetry Collector) consuming InfraFacts and BudgetConstraints.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+triggers:
+  - name: tsdb-cardinality-or-scrape-alert
+    source: alertmanager
+    match_labels:
+      domain: observability
+    extract_fields:
+      - status
+      - commonLabels.alertname
+      - commonLabels.job
+      - commonAnnotations.summary
+    dedup_key_fields:
+      - commonLabels.alertname
+      - commonLabels.job
+    cooldown_seconds: 300
+    max_concurrency: 1
+    suggested_mode: shadow
+
+verification:
+  sandbox: none
+  commands:
+    - name: observability-prometheus-otel-and-alertmanager-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import json, os, shutil, subprocess, sys
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform", ".galt"}
+          yaml_files, json_files, jsonnet_files = [], [], []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  low = fn.lower()
+                  if low.endswith((".yaml", ".yml")):
+                      yaml_files.append(rel)
+                  elif low.endswith(".json"):
+                      json_files.append(rel)
+                  elif low.endswith((".jsonnet", ".libsonnet")):
+                      jsonnet_files.append(rel)
+          if not yaml_files and not json_files and not jsonnet_files:
+              sys.stderr.write("no observability YAML, Grafana JSON, or Tanka Jsonnet files found\n")
+              sys.exit(1)
+          for jp in json_files:
+              with open(jp, "r", encoding="utf-8", errors="replace") as fh:
+                  try:
+                      json.load(fh)
+                  except Exception as exc:
+                      sys.stderr.write(f"invalid JSON in {jp}: {exc}\n")
+                      sys.exit(1)
+          if yaml is not None:
+              for yp in yaml_files:
+                  with open(yp, "r", encoding="utf-8", errors="replace") as fh:
+                      try:
+                          docs = list(yaml.safe_load_all(fh))
+                      except Exception as exc:
+                          sys.stderr.write(f"invalid YAML in {yp}: {exc}\n")
+                          sys.exit(1)
+                  base = os.path.basename(yp).lower()
+                  for doc in docs:
+                      if not isinstance(doc, dict):
+                          continue
+                      # OpenTelemetry Collector safety: require memory_limiter in processors when service.pipelines exists
+                      if "receivers" in doc and "exporters" in doc and isinstance(doc.get("service"), dict):
+                          procs = doc.get("processors") or {}
+                          if "memory_limiter" not in procs:
+                              sys.stderr.write(f"{yp}: OTel Collector config must include 'memory_limiter' processor to prevent OOM crashes\n")
+                              sys.exit(1)
+                      # Alertmanager config check
+                      if "alertmanager" in base and ("route" not in doc or "receivers" not in doc):
+                          sys.stderr.write(f"{yp}: Alertmanager config requires top-level 'route' and 'receivers'\n")
+                          sys.exit(1)
+                      # Prometheus rule group check
+                      if "groups" in doc and isinstance(doc["groups"], list):
+                          for grp in doc["groups"]:
+                              for rule in (grp.get("rules") or []) if isinstance(grp, dict) else []:
+                                  if isinstance(rule, dict) and ("alert" in rule or "record" in rule):
+                                      if not str(rule.get("expr", "")).strip():
+                                          sys.stderr.write(f"{yp}: Prometheus rule in group {grp.get('name')} has empty 'expr'\n")
+                                          sys.exit(1)
+          promtool = shutil.which("promtool")
+          if promtool and yaml_files:
+              for yp in yaml_files:
+                  b = os.path.basename(yp).lower()
+                  if b in ("prometheus.yml", "prometheus.yaml"):
+                      rc = subprocess.run([promtool, "check", "config", yp], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                      if rc.returncode != 0:
+                          sys.stderr.write(f"promtool check config {yp} failed:\n{rc.stdout}\n")
+                          sys.exit(rc.returncode)
+      required: true
