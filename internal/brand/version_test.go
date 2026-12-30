@@ -117,7 +117,7 @@ func TestResolveBuildInfoSourcesAndReproducibleTimestamp(t *testing.T) {
 		},
 	}
 	b2 := resolveBuildInfoFrom(defaultDevVersion, "", "", "", "", vcsInfo)
-	if b2.Version != "0.3.0-dev+fccaa430.dirty" || !b2.Dirty || b2.GitTreeState != "dirty" || b2.BuildSource != BuildSourceVCSBuildInfo {
+	if b2.Version != "0.4.0-dev+fccaa430.dirty" || !b2.Dirty || b2.GitTreeState != "dirty" || b2.BuildSource != BuildSourceVCSBuildInfo {
 		t.Fatalf("dirty vcs build info mismatch: %+v", b2)
 	}
 	if b2.BuildDate != "2026-12-27T21:15:00Z" {
@@ -138,8 +138,8 @@ func TestResolveBuildInfoSourcesAndReproducibleTimestamp(t *testing.T) {
 		},
 	}
 	bPseudo := resolveBuildInfoFrom(defaultDevVersion, "", "", "", "", pseudoInfo)
-	if bPseudo.Version != "0.3.0-dev+fccaa432.dirty" || bPseudo.BuildSource != BuildSourceVCSBuildInfo {
-		t.Fatalf("Go 1.24+ pseudo-version must resolve to 0.3.0-dev+fccaa432.dirty, got: %+v", bPseudo)
+	if bPseudo.Version != "0.4.0-dev+fccaa432.dirty" || bPseudo.BuildSource != BuildSourceVCSBuildInfo {
+		t.Fatalf("Go 1.24+ pseudo-version must resolve to 0.4.0-dev+fccaa432.dirty, got: %+v", bPseudo)
 	}
 
 	// Case 4: Explicit release ldflags override.

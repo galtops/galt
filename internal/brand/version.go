@@ -20,7 +20,7 @@ import (
 // ("0.3.0-dev") so post-release development builds stamp 0.3.0-dev+<sha> (which
 // strictly orders > 0.2.0 and < 0.3.0 under SemVer 2.0.0) and NEVER regress to
 // 0.2.0-dev+<sha>.
-const defaultDevVersion = "0.3.0-dev"
+const defaultDevVersion = "0.4.0-dev"
 
 // Build-source provenance labels emitted in `galt version --json`.
 const (
