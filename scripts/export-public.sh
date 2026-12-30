@@ -162,7 +162,10 @@ fi
 # 3a. Forbidden personal or legacy-brand content check (enforced across ALL files, including *_test.go).
 # Character classes prevent this script's own regex literal from self-matching.
 PERSONAL_BRAND_PATTERN='[e]milio|[e]rod507|[n]s73|172\.16\.28|[f]urybot|[a]rchworkbeast|[v]agrantWork|\b[a]nvil\b'
-BRAND_MATCHES="$(grep -rn -iE "$PERSONAL_BRAND_PATTERN" "$STAGE_DIR" || true)"
+BRAND_MATCHES="$({
+  grep -rn -iE "$PERSONAL_BRAND_PATTERN" "$STAGE_DIR" || true
+  grep -rn --exclude='export-public.sh' -iE 'PHASE[0-9]+_PROMPT\.md|BUSINESS_PLAN_PROMPT\.md|Reference Only — Do Not Implement' "$STAGE_DIR" || true
+})"
 
 if [[ -n "$BRAND_MATCHES" ]]; then
   echo "export-public: AUDIT FAILED — personal or legacy-brand pattern(s) detected:" >&2
