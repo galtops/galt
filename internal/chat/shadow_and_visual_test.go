@@ -383,8 +383,8 @@ verification:
 	if err != nil {
 		t.Fatalf("sessA.Run failed: %v\nstderr:\n%s", err, errA.String())
 	}
-	if !strings.Contains(outA.String(), "/shell [off|sandbox|prompt|auto|reset|status]") {
-		t.Fatalf("expected /help to include auto in /shell usage:\n%s", outA.String())
+	if !strings.Contains(outA.String(), "/shell [off|readonly|sandbox|prompt|auto|reset|status]") {
+		t.Fatalf("expected /help to include readonly and auto in /shell usage:\n%s", outA.String())
 	}
 	diskAfterA, _ := os.ReadFile(filepath.Join(workDir, "svc.go"))
 	if string(diskAfterA) != origSvc {

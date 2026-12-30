@@ -34,7 +34,7 @@ echo ""
 echo "=== [3/3] Rebuilding Image & Converging Tanka Manifests onto Cluster ==="
 MISE_TRUSTED_CONFIG_PATHS="${MISE_TRUSTED_CONFIG_PATHS:+$MISE_TRUSTED_CONFIG_PATHS:}$PWD" "$MISE_BIN" run app:image
 KUBECONFIG="$PWD/kubeconfig" "$TK_BIN" apply environments/default --auto-approve=always
-"$KUBECTL_BIN" --kubeconfig ./kubeconfig -n tasks-stack delete pod -l app=tasks-api --wait=false >/dev/null 2>&1 || true
+"$KUBECTL_BIN" --kubeconfig ./kubeconfig -n tasks-stack rollout restart deployment/tasks-api >/dev/null 2>&1 || true
 "$KUBECTL_BIN" --kubeconfig ./kubeconfig -n tasks-stack rollout status deployment/tasks-api --timeout=90s
 curl -fsS http://192.168.88.21:30080/readyz
 echo ""

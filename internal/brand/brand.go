@@ -117,6 +117,27 @@ const (
 
 	// DefaultEscalationsSubdir stores paused Human-in-the-Loop escalation checkpoints for `galt resume`.
 	DefaultEscalationsSubdir = "escalations"
+
+	// TelemetryDisabledEnvVar hard-disables opt-in telemetry queueing and network egress when set to 1/true.
+	TelemetryDisabledEnvVar = "GALT_TELEMETRY_DISABLED"
+
+	// DoNotTrackEnvVar honors the standard DO_NOT_TRACK=1 console privacy convention.
+	DoNotTrackEnvVar = "DO_NOT_TRACK"
+
+	// FeedbackURLEnvVar overrides the default POST /api/v1/feedback intake URL.
+	FeedbackURLEnvVar = "GALT_FEEDBACK_URL"
+
+	// TelemetryURLEnvVar overrides the default POST /api/v1/telemetry/batch intake URL.
+	TelemetryURLEnvVar = "GALT_TELEMETRY_URL"
+
+	// DefaultFeedbackURL is the production GaltOps user-approved feedback intake endpoint.
+	DefaultFeedbackURL = "https://galtops.com/api/v1/feedback"
+
+	// DefaultTelemetryBatchURL is the production GaltOps opt-in telemetry batch endpoint.
+	DefaultTelemetryBatchURL = "https://galtops.com/api/v1/telemetry/batch"
+
+	// DefaultCohortInstallIDFileName stores a rotatable 0600 random UUID for opt-in anonymized telemetry.
+	DefaultCohortInstallIDFileName = "cohort_install_id"
 )
 
 // DefaultConfigDir resolves the user configuration directory in priority order:

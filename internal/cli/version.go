@@ -49,6 +49,8 @@ type VersionJSONReport struct {
 	Platform                      string                 `json:"platform"`
 	CGOEnabled                    bool                   `json:"cgo_enabled"`
 	CommercialModeDefault         bool                   `json:"commercial_mode_default"`
+	TelemetryMode                 string                 `json:"telemetry_mode"`
+	TelemetryOverrideEnv          string                 `json:"telemetry_override_env,omitempty"`
 	EmbeddedSigningKeyIDs         []string               `json:"embedded_signing_key_ids"`
 	SupportedCartridgeAPIVersions []string               `json:"supported_cartridge_api_versions"`
 	SupportedEnvelopeVersions     []string               `json:"supported_envelope_versions"`
@@ -104,8 +106,8 @@ func (a *App) runVersion(ctx context.Context, args []string) error {
 		"%s version %s (commit %s, %s, built %s, source=%s)\n",
 		rep.App, rep.Version, commitDisplay, rep.GitTreeState, rep.BuildDate, rep.BuildSource,
 	)
-	fmt.Fprintf(a.Stdout, "  Runtime:          %s %s (cgo=%t, commercial_mode_default=%t)\n",
-		rep.GoVersion, rep.Platform, rep.CGOEnabled, rep.CommercialModeDefault,
+	fmt.Fprintf(a.Stdout, "  Runtime:          %s %s (cgo=%t, commercial_mode_default=%t, telemetry=%s)\n",
+		rep.GoVersion, rep.Platform, rep.CGOEnabled, rep.CommercialModeDefault, rep.TelemetryMode,
 	)
 	fmt.Fprintf(a.Stdout, "  Cartridge API:    %s (envelopes: %s)\n",
 		strings.Join(rep.SupportedCartridgeAPIVersions, ", "),
@@ -150,10 +152,16 @@ func (a *App) runVersion(ctx context.Context, args []string) error {
 
 func buildVersionReport(ctx context.Context, bi brand.BuildInfo, configDirOverride string) VersionJSONReport {
 	var rawDBPath string
+	var polCfg *policy.FileConfig
 	if cfgDir, err := resolveConfigDir(configDirOverride); err == nil && strings.TrimSpace(cfgDir) != "" {
 		rawDBPath = filepath.Join(cfgDir, brand.DefaultDBFileName)
+		if loadedPol, pErr := policy.LoadOrDefault(filepath.Join(cfgDir, brand.DefaultPolicyFileName)); pErr == nil {
+			polCfg = loadedPol
+		}
 	}
 	probe := store.ProbeSchemaReadOnly(ctx, rawDBPath)
+	telemetryMode := polCfg.EffectiveTelemetryMode()
+	_, telemetryEnv := policy.IsTelemetryEnvDisabled()
 
 	return VersionJSONReport{
 		OutputSchema:                  VersionOutputSchema,
@@ -168,6 +176,8 @@ func buildVersionReport(ctx context.Context, bi brand.BuildInfo, configDirOverri
 		Platform:                      bi.Platform,
 		CGOEnabled:                    bi.CGOEnabled,
 		CommercialModeDefault:         policy.Default().CommercialMode,
+		TelemetryMode:                 telemetryMode,
+		TelemetryOverrideEnv:          telemetryEnv,
 		EmbeddedSigningKeyIDs:         brand.EmbeddedSigningKeyIDs(),
 		SupportedCartridgeAPIVersions: brand.SupportedCartridgeAPIVersions(),
 		SupportedEnvelopeVersions:     brand.SupportedEnvelopeVersions(),

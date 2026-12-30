@@ -40,7 +40,7 @@ var orderedSlashCommands = []slashCommandSpec{
 	{name: "/escalate", usage: "/escalate [feedback]", description: "Re-run undesirable turn on Frontier Architect (even if tests passed)", hasArgMenu: true},
 	{name: "/shield", usage: "/shield [on|off|status]", description: "Toggle per-session OpenRouter quota-shield (off = Local -> Frontier)", hasArgMenu: true},
 	{name: "/verify", usage: "/verify [on|off|sandbox]", description: "Toggle verification & sandbox (on, off, none, docker, podman)", hasArgMenu: true},
-	{name: "/shell", usage: "/shell [off|sandbox|prompt|auto|reset|status]", description: "Set Two-Tier command mode (off = verify-only, sandbox = container, prompt/auto = guardrailed host)", hasArgMenu: true},
+	{name: "/shell", usage: "/shell [off|readonly|sandbox|prompt|auto|reset|status]", description: "Set Two-Tier command mode (off = verify-only, readonly = non-mutating live inspection, sandbox = container, prompt/auto = guardrailed host)", hasArgMenu: true},
 	{name: "/mode", usage: "/mode [shadow|apply|status]", description: "Toggle read-only Shadow Mode ([APPROVE / REJECT / ESCALATE]) vs direct apply", hasArgMenu: true},
 	{name: "/undo", usage: "/undo [--list|<id>]", description: "Revert the last approved filesystem-only Shadow checkpoint (workspace files only, not cluster/DB)", hasArgMenu: true},
 	{name: "/review", usage: "/review [tier-up|local|auto|off]", description: "Peer review (PASS | local REVISE | stronger-tier ESCALATE | opt-in HUMAN)", hasArgMenu: true},
@@ -52,6 +52,7 @@ var orderedSlashCommands = []slashCommandSpec{
 	{name: "/search", usage: "/search <query>", description: "Search hybrid FTS5 + sqlite-vec clean-room recipe cache", hasArgMenu: false},
 	{name: "/prune", usage: "/prune [off|<budget>|<q>]", description: "Preview AST/diff pruner or set per-turn token budget", hasArgMenu: true},
 	{name: "/capture", usage: "/capture [title]", description: "Promote last verified turn into hybrid recipe cache", hasArgMenu: false},
+	{name: "/feedback", usage: "/feedback [note | --out <report.json>]", description: "Preview or save a scrubbed diagnostic bundle for the last turn (zero auto-upload)", hasArgMenu: false},
 	{name: "/queue", usage: "/queue", description: "List queued follow-up prompts waiting to run next", hasArgMenu: false},
 	{name: "/drop", usage: "/drop [all|<index>]", description: "Clear queued follow-up prompts", hasArgMenu: true},
 	{name: "/interrupt", usage: "/interrupt [new prompt]", description: "Cancel active turn immediately (and optionally start new prompt)", hasArgMenu: false},
@@ -178,6 +179,7 @@ func (s *Session) completeCommandArgs(ctx context.Context, cmdTok string, argTai
 		}
 		return filterArgChoices("/shell ", argTail, []CompletionItem{
 			{Display: "off", Description: fmt.Sprintf("Default baseline: mid-loop Cartridge run_verification only, no arbitrary shell (active: %s)", s.shellMode)},
+			{Display: "readonly", Description: "Enable strictly non-mutating live discovery/audit commands (mutations & secret dumps blocked)"},
 			{Display: "sandbox", Description: "Enable run_command inside air-gapped --network=none --cap-drop=ALL container"},
 			{Display: "prompt", Description: "Enable guardrailed host run_command with interactive [y/n/p/b + feedback] confirmation"},
 			{Display: "auto", Description: "Enable autonomous guardrailed host run_command (enforces all Go workstation safety rules without prompts)"},

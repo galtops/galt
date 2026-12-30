@@ -29,8 +29,10 @@ func run() int {
 
 	app := cli.NewApp()
 	if err := app.Run(ctx, os.Args[1:]); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", brand.AppName, err)
-		return 1
+		if !cli.IsSilentExitError(err) {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", brand.AppName, err)
+		}
+		return cli.ResolveExitCode(err)
 	}
-	return 0
+	return cli.ExitOK
 }

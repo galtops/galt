@@ -88,9 +88,16 @@ func (r *Router) RetrieveRecipeHintsWithMode(
 		return nil, fmt.Errorf("search recipe cache: %w", err)
 	}
 
-	// Standard Apache-2.0 directory Cartridges seed directly into store.db;
-	// only commercial / encrypted Cartridges keep their vendor seeds strictly in RAM.
-	if !cart.IsCommercial() || len(cart.SeedRecipes) == 0 {
+	// Standard Apache-2.0 directory Cartridges seed directly into store.db during `galt init`.
+	// When store.db is unseeded (e.g. Zero-Init Stateless CI Mode or `galt init --no-seed`),
+	// fall back to instant <0.3ms in-RAM BM25F over cart.SeedRecipes while preserving clean-room provenance!
+	if !cart.IsCommercial() {
+		if len(dbHits) > 0 || len(cart.SeedRecipes) == 0 {
+			return dbHits, nil
+		}
+		return scoreSeedsInRAM(cart, queryText, nil, nil, maxHints, false), nil
+	}
+	if len(cart.SeedRecipes) == 0 {
 		return dbHits, nil
 	}
 
@@ -243,6 +250,17 @@ func scoreCommercialSeedsInRAM(
 	docVectors [][]float32,
 	limit int,
 ) []store.ScoredRecipe {
+	return scoreSeedsInRAM(cart, queryText, queryVec, docVectors, limit, true)
+}
+
+func scoreSeedsInRAM(
+	cart *cartridge.Cartridge,
+	queryText string,
+	queryVec []float32,
+	docVectors [][]float32,
+	limit int,
+	forceCommercial bool,
+) []store.ScoredRecipe {
 	n := len(cart.SeedRecipes)
 	if n == 0 || limit <= 0 {
 		return nil
@@ -309,7 +327,18 @@ func scoreCommercialSeedsInRAM(
 		}
 	}
 
-	cartRef, bundleSerial := cart.CommercialProvenanceRefs()
+	isCommercial := forceCommercial || cart.IsCommercial()
+	srcLic := cart.Manifest.Provenance.SourceLicense
+	if strings.TrimSpace(srcLic) == "" {
+		srcLic = "Apache-2.0"
+	}
+	trainable := cart.Manifest.Provenance.Trainable
+	var cartRef, bundleSerial string
+	if isCommercial {
+		cartRef, bundleSerial = cart.CommercialProvenanceRefs()
+		srcLic = provenance.LicenseGaltOpsCommercial
+		trainable = false
+	}
 	var scored []store.ScoredRecipe
 	for i, sr := range cart.SeedRecipes {
 		if acc[i].rrfScore <= 0 {
@@ -334,8 +363,8 @@ func scoreCommercialSeedsInRAM(
 				ProprietaryLineage:     false,
 				VerifyStatus:           provenance.VerifyPassed,
 				VerifiedPass:           true,
-				SourceLicense:          provenance.LicenseGaltOpsCommercial,
-				Trainable:              false,
+				SourceLicense:          srcLic,
+				Trainable:              trainable,
 				CommercialCartridgeRef: cartRef,
 				CommercialBundleSerial: bundleSerial,
 				InMemoryOnly:           true,

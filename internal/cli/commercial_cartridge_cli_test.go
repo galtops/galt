@@ -59,8 +59,8 @@ func TestCommercialCartridgeCLIEndToEnd(t *testing.T) {
 		if err := json.Unmarshal(out.Bytes(), &verRep); err != nil {
 			t.Fatalf("decode VersionJSONReport: %v", err)
 		}
-		if verRep.BinarySchemaVersion != 4 {
-			t.Fatalf("expected binary_schema_version=4, got %d", verRep.BinarySchemaVersion)
+		if verRep.BinarySchemaVersion != store.CurrentSchemaVersion {
+			t.Fatalf("expected binary_schema_version=%d, got %d", store.CurrentSchemaVersion, verRep.BinarySchemaVersion)
 		}
 		hasEncV2 := false
 		for _, env := range verRep.SupportedEnvelopeVersions {

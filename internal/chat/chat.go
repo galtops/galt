@@ -35,6 +35,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -53,6 +54,7 @@ import (
 	"github.com/galtops/galt/internal/batcher"
 	"github.com/galtops/galt/internal/brand"
 	"github.com/galtops/galt/internal/cartridge"
+	"github.com/galtops/galt/internal/feedback"
 	"github.com/galtops/galt/internal/mcp"
 	"github.com/galtops/galt/internal/policy"
 	"github.com/galtops/galt/internal/provenance"
@@ -1763,6 +1765,8 @@ func (s *Session) handleSlashCommand(ctx context.Context, raw string) (exit bool
 		return false, s.cmdBatch(ctx, rest)
 	case "/capture":
 		return false, s.cmdCapture(ctx, rest)
+	case "/feedback":
+		return false, s.cmdFeedback(rest)
 	case "/compact":
 		return false, s.cmdCompact(ctx, rest)
 	case "/queue":
@@ -1804,7 +1808,8 @@ func (s *Session) printHelp() {
   /escalate [feedback | --streak <n|off>]              Re-run last undesirable turn on Frontier Architect (even if tests passed)
   /model <tag|default>                                 Set or clear explicit model override
   /verify [on|off|none|docker|podman]                  Toggle post-turn verification & optional sandbox mode
-  /shell [off|sandbox|prompt|auto|reset|status]        Set Two-Tier command mode (off = verify-only, sandbox = container, prompt/auto = guardrailed host)
+  /shell [off|readonly|sandbox|prompt|auto|reset|status]
+                                                       Set Two-Tier command mode (off = verify-only, readonly = non-mutating live inspection, sandbox = container, prompt/auto = guardrailed host)
   /mode [shadow|apply|status]                          Toggle read-only Shadow Mode ([APPROVE / REJECT / ESCALATE] gate) vs direct apply
   /undo [--list|<checkpoint_id>]                       Revert the most recent approved Shadow Mode checkpoint in this workspace
   /review [tier-up|local[:model]|auto|off|status]      Peer-review last turn (PASS | 1-round local REVISE | stronger-tier ESCALATE)
@@ -1815,6 +1820,7 @@ func (s *Session) printHelp() {
   /new <dir> <tag> <prompt>                            Create directory, switch workspace+tag, and run verified build
   /batch <goal>                                        Decompose & run multi-file DAG via 3-tier Batcher
   /capture [optional title]                            Promote last verified turn into hybrid recipe cache
+  /feedback [note | --out <report.json>]               Preview or save a scrubbed diagnostic bundle for the last turn (zero auto-upload)
   /queue                                               List queued follow-up prompts waiting to run next
   /drop [all|<index>]                                  Clear queued follow-up prompts
   /interrupt [new prompt]                              Cancel running turn immediately (and optionally start new prompt)
@@ -2463,6 +2469,8 @@ func (s *Session) describeShellMode() string {
 		return "prompt (run_verification + guardrailed host run_command with [y/n/p/b] confirmation)"
 	case agent.ShellModeAuto:
 		return "auto (run_verification + autonomous guardrailed host run_command)"
+	case agent.ShellModeReadOnly:
+		return "readonly (run_verification + non-mutating live discovery/audit commands; mutations & secret dumps blocked)"
 	default:
 		return "off (default: Cartridge run_verification only, no arbitrary shell)"
 	}
@@ -2484,7 +2492,7 @@ func (s *Session) cmdShell(ctx context.Context, rest string) error {
 
 	mode, err := agent.NormalizeShellMode(arg)
 	if err != nil {
-		return fmt.Errorf("invalid /shell argument %q (expected off, sandbox, prompt, auto, reset, or status)", rest)
+		return fmt.Errorf("invalid /shell argument %q (expected off, readonly, sandbox, prompt, auto, reset, or status)", rest)
 	}
 	prev := s.shellMode
 	s.shellMode = mode
@@ -2934,6 +2942,73 @@ func (s *Session) cmdCapture(ctx context.Context, rest string) error {
 		s.lastTurn.attempt.Execution.Trainable,
 		formatCachedRecipeLine(cartName, titleOverride, s.lastTurn.prompt, recipeID),
 	)
+	return nil
+}
+
+func (s *Session) cmdFeedback(rest string) error {
+	if !s.lastTurn.valid {
+		return errors.New("feedback refused: no completed turn available in this chat session yet")
+	}
+	outPath := ""
+	note := strings.TrimSpace(rest)
+	if strings.HasPrefix(note, "--out ") {
+		tail := strings.TrimSpace(strings.TrimPrefix(note, "--out "))
+		if sp := strings.IndexAny(tail, " \t"); sp > 0 {
+			outPath = strings.TrimSpace(tail[:sp])
+			note = strings.TrimSpace(tail[sp+1:])
+		} else {
+			outPath = tail
+			note = ""
+		}
+	}
+
+	cartName := ""
+	cartVer := "0.1.0"
+	if s.lastTurn.cartridge != nil {
+		cartName = s.lastTurn.cartridge.Name()
+		cartVer = s.lastTurn.cartridge.Manifest.Metadata.Version
+	}
+	provKind := "local"
+	provBackend := ""
+	if s.rt != nil && s.rt.Registry() != nil {
+		if sp, ok := s.rt.Registry().Spec(s.lastTurn.attempt.ProviderID); ok {
+			provKind = string(sp.Kind)
+			provBackend = sp.Backend
+		}
+	}
+
+	rep, err := feedback.BuildScrubbedFeedbackReport(feedback.BuildFeedbackInput{
+		Exec:                  s.lastTurn.attempt.Execution,
+		CartridgeName:         cartName,
+		CartridgeVersion:      cartVer,
+		ExecutionMode:         s.executionMode,
+		ProviderKind:          provKind,
+		ProviderBackend:       provBackend,
+		TurnCount:             s.lastTurn.attempt.AgentTurns,
+		SensitiveReadsBlocked: s.lastTurn.attempt.SensitiveReadsBlocked,
+		OperatorNote:          note,
+		SubmissionChannel:     feedback.ChannelCLIDirect,
+		Now:                   time.Now().UTC(),
+	})
+	if err != nil {
+		return err
+	}
+	rawJSON, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return err
+	}
+	if outPath != "" {
+		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(outPath, append(rawJSON, '\n'), 0o600); err != nil {
+			return err
+		}
+		fmt.Fprintf(s.stdout, "Saved scrubbed diagnostic bundle (%d bytes, 0600): %s (0 bytes transmitted)\n", len(rawJSON)+1, outPath)
+		return nil
+	}
+	fmt.Fprintf(s.stdout, "=== Scrubbed Feedback Report Preview (0 bytes transmitted) ===\n%s\n", string(rawJSON))
+	fmt.Fprintf(s.stdout, "To save or submit: `/feedback --out report.json <note>` or `%s feedback submit --exec %s`\n", brand.AppName, s.lastTurn.attempt.Execution.ID)
 	return nil
 }
 

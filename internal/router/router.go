@@ -422,6 +422,7 @@ type RunRequest struct {
 	OnToolCall                  func(turn int, toolName string, targetPath string)
 	OnEscalation                func(fromProvider string, toProvider string, tier string, reason string)
 	OnPrune                     func(res pruner.Result)
+	OnOutboundBrief             func(info OutboundBriefInfo)
 	Images                      []agent.ImageAttachment
 	RequireMCP                  bool // Fail closed if Cartridge tools.mcp_config cannot connect
 	DisableMCP                  bool // Skip loading Cartridge tools.mcp_config even when present
@@ -455,6 +456,18 @@ type RunRequest struct {
 	DryRun                      bool                     // Computes Plan (read-only cache retrieval + routing decision) with zero LLM/CLI or SQLite write side effects
 	VerifyTimeout               time.Duration
 	DelegationTimeout           time.Duration
+}
+
+// OutboundBriefInfo summarizes a pre-scrubbed payload about to leave the local
+// workstation for an external cloud/CLI provider (`--show-outbound-brief`).
+type OutboundBriefInfo struct {
+	ProviderID       string
+	ProviderKind     provenance.ProviderKind
+	Model            string
+	PayloadBytes     int
+	PrunedSlices     int
+	PatternsScrubbed int
+	PreviewText      string
 }
 
 // RoutePlan captures the side-effect-free routing decision and retrieved cache hits.
@@ -1202,6 +1215,17 @@ func (r *Router) executeAttempt(
 		}
 		delegatorPrompt, delRed := pruner.SanitizeContextText(delegatorPrompt)
 		patternsScrubbed += delRed
+		if req.OnOutboundBrief != nil && prov.Kind != provenance.KindLocal {
+			req.OnOutboundBrief(OutboundBriefInfo{
+				ProviderID:       prov.ID,
+				ProviderKind:     prov.Kind,
+				Model:            model,
+				PayloadBytes:     len(cart.SystemPrompt) + len(delegatorPrompt),
+				PrunedSlices:     prunedSlices,
+				PatternsScrubbed: patternsScrubbed,
+				PreviewText:      delegatorPrompt,
+			})
+		}
 
 		var res providers.DelegationResult
 		var err error
@@ -1342,6 +1366,18 @@ func (r *Router) executeAttempt(
 			}
 
 			userMsgText := FormatUserTaskMessage(hints, prunedBlock, taskPrompt)
+			if req.OnOutboundBrief != nil && prov.Kind != provenance.KindLocal {
+				cleanPreview, _ := pruner.SanitizeContextText(userMsgText)
+				req.OnOutboundBrief(OutboundBriefInfo{
+					ProviderID:       prov.ID,
+					ProviderKind:     prov.Kind,
+					Model:            model,
+					PayloadBytes:     len(cart.SystemPrompt) + len(cleanPreview),
+					PrunedSlices:     prunedSlices,
+					PatternsScrubbed: patternsScrubbed,
+					PreviewText:      cleanPreview,
+				})
+			}
 			loopRes, err := agent.RunLoop(ctx, agent.LoopRequest{
 				Completer:         comp,
 				VisionDigester:    digester,
@@ -1449,6 +1485,26 @@ func (r *Router) executeAttempt(
 			midLoopVerifyPassed = loopRes.LastCleanVerifyPassed
 		} else {
 			msgs := BuildKVCacheMessagesWithHistory(cart.SystemPrompt, req.PriorHistory, hints, prunedBlock, taskPrompt)
+			if req.OnOutboundBrief != nil && prov.Kind != provenance.KindLocal {
+				totalBytes := 0
+				var preview string
+				for _, m := range msgs {
+					totalBytes += len(m.Content)
+					if m.Role == "user" {
+						preview = m.Content
+					}
+				}
+				cleanPreview, _ := pruner.SanitizeContextText(preview)
+				req.OnOutboundBrief(OutboundBriefInfo{
+					ProviderID:       prov.ID,
+					ProviderKind:     prov.Kind,
+					Model:            model,
+					PayloadBytes:     totalBytes,
+					PrunedSlices:     prunedSlices,
+					PatternsScrubbed: patternsScrubbed,
+					PreviewText:      cleanPreview,
+				})
+			}
 			resp, err := comp.CompleteTurn(ctx, providers.TurnRequest{
 				Model:     model,
 				Messages:  msgs,

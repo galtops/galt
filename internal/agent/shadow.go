@@ -225,6 +225,41 @@ func (s *ShadowOverlay) ModifiedPaths() []string {
 	return paths
 }
 
+// RenderUnifiedPatch renders a complete, untruncated `git apply` / `patch -p1`
+// compatible unified diff of all non-binary staged ShadowOverlay changes.
+func (s *ShadowOverlay) RenderUnifiedPatch() string {
+	changes := s.Changes()
+	if len(changes) == 0 {
+		return ""
+	}
+	const unlimitedLines = 1 << 30
+	var buf strings.Builder
+	for _, ch := range changes {
+		if ch.IsBinary {
+			continue
+		}
+		if !ch.Deleted && ch.ExistedPrior && string(ch.Original) == string(ch.Proposed) {
+			continue
+		}
+		if ch.Deleted {
+			fmt.Fprintf(&buf, "--- a/%s\n+++ /dev/null\n", ch.RelPath)
+			buf.WriteString(renderDeletedLineDiff(string(ch.Original), unlimitedLines))
+			continue
+		}
+		if !ch.ExistedPrior {
+			fmt.Fprintf(&buf, "--- /dev/null\n+++ b/%s\n", ch.RelPath)
+		} else {
+			fmt.Fprintf(&buf, "--- a/%s\n+++ b/%s\n", ch.RelPath, ch.RelPath)
+		}
+		buf.WriteString(simpleLineDiff(string(ch.Original), string(ch.Proposed), ch.ExistedPrior, unlimitedLines))
+	}
+	if buf.Len() == 0 {
+		return ""
+	}
+	out := strings.TrimRight(buf.String(), "\n") + "\n"
+	return out
+}
+
 // RenderDiffPreview formats a clean, readable unified diff preview of all
 // proposed changes suitable for 90-second terminal demos and operator review.
 func (s *ShadowOverlay) RenderDiffPreview(maxLinesPerFile int) string {
