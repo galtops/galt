@@ -67,6 +67,9 @@ const (
 	// RegistryURLEnvVar overrides the default GaltOps cartridge sync base URL (`https://api.galtops.com`).
 	RegistryURLEnvVar = "GALT_REGISTRY_URL"
 
+	// CACertFileEnvVar supplies an optional PEM root CA bundle for enterprise HTTPS proxy TLS verification.
+	CACertFileEnvVar = "GALT_CA_CERT_FILE"
+
 	// DefaultRegistryBaseURL is the production GaltOps entitlement & cartridge sync endpoint root.
 	DefaultRegistryBaseURL = "https://api.galtops.com"
 

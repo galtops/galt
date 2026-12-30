@@ -1,6 +1,7 @@
 package brand_test
 
 import (
+	"crypto/ed25519"
 	"path/filepath"
 	"testing"
 
@@ -44,5 +45,13 @@ func TestKubernetesStyleCartridgeAPIVersion(t *testing.T) {
 	}
 	if brand.CartridgeAPIVersion != "galtops.com/v1alpha1" {
 		t.Fatalf("CartridgeAPIVersion = %q, want %q", brand.CartridgeAPIVersion, "galtops.com/v1alpha1")
+	}
+}
+
+func TestEmbeddedReleaseSigningPublicKeyIsValidEd25519(t *testing.T) {
+	keys := brand.EmbeddedSigningPublicKeys()
+	pub, ok := keys[brand.DefaultReleaseSigningKeyID]
+	if !ok || len(pub) != ed25519.PublicKeySize {
+		t.Fatalf("EmbeddedSigningPublicKeys()[%q] invalid: ok=%v len=%d", brand.DefaultReleaseSigningKeyID, ok, len(pub))
 	}
 }
