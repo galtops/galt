@@ -3,6 +3,8 @@ package cli
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -349,7 +351,7 @@ func (a *App) runCartridgeSync(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet(brand.AppName+" cartridge sync", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	var g globalOpts
-	var fromFile, registryURL, destDir, keyFile string
+	var fromFile, registryURL, destDir, keyFile, caCertFile string
 	var extraSigningPubs multiStringFlag
 	var allowDowngrade, noPrune, allowPrereleaseFloor, asJSON bool
 	bindGlobalFlags(fs, &g)
@@ -357,6 +359,7 @@ func (a *App) runCartridgeSync(ctx context.Context, args []string) error {
 	fs.StringVar(&registryURL, "registry-url", "", "Override GaltOps Registry base URL (default: $"+brand.RegistryURLEnvVar+" or "+brand.DefaultRegistryBaseURL+")")
 	fs.StringVar(&destDir, "dest", "", "Destination Cartridges directory (default: ~/.config/"+brand.AppName+"/cartridges)")
 	fs.StringVar(&keyFile, "key-file", "", "Optional customer/fleet X25519 private key file override")
+	fs.StringVar(&caCertFile, "ca-cert", "", "Optional PEM root CA bundle for enterprise HTTPS proxy TLS verification (default: $GALT_CA_CERT_FILE)")
 	fs.Var(&extraSigningPubs, "signing-pubkey", "Optional trusted Ed25519 verification public key (`galt-ed25519-pub:<id>:<base64>`)")
 	fs.BoolVar(&allowDowngrade, "allow-downgrade", false, "Permit syncing an EntitlementManifest with lower manifest_seq than previously verified")
 	fs.BoolVar(&noPrune, "no-prune", false, "Keep unsubscribed local .cartridge.enc files on disk (still blocked from loading)")
@@ -387,6 +390,25 @@ func (a *App) runCartridgeSync(ctx context.Context, args []string) error {
 	if strings.TrimSpace(registryURL) == "" {
 		registryURL = providers.ResolveEnv(brand.RegistryURLEnvVar, dotEnv)
 	}
+	if strings.TrimSpace(caCertFile) == "" {
+		caCertFile = providers.ResolveEnv(brand.CACertFileEnvVar, dotEnv)
+	}
+
+	var tlsCfg *tls.Config
+	if trimmedCA := strings.TrimSpace(caCertFile); trimmedCA != "" {
+		pemBytes, rErr := os.ReadFile(trimmedCA)
+		if rErr != nil {
+			return fmt.Errorf("cartridge sync: read --ca-cert %q: %w", trimmedCA, rErr)
+		}
+		pool, pErr := x509.SystemCertPool()
+		if pErr != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return fmt.Errorf("cartridge sync: parse PEM certificate(s) from %q", trimmedCA)
+		}
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}
+	}
 
 	extraPubs, err := parseExtraSigningPubKeyTokens(extraSigningPubs)
 	if err != nil {
@@ -404,6 +426,7 @@ func (a *App) runCartridgeSync(ctx context.Context, args []string) error {
 		NoPrune:                noPrune,
 		AllowPrereleaseFloor:   allowPrereleaseFloor,
 		ExtraSigningPublicKeys: extraPubs,
+		TLSClientConfig:        tlsCfg,
 		Now:                    a.now(),
 		OnWarning:              a.cartridgeWarningWriter(),
 	})

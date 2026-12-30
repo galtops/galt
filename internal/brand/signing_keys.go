@@ -13,10 +13,10 @@ const (
 	// DefaultReleaseSigningKeyID identifies GaltOps' compiled first-party Ed25519
 	// Cartridge release verification public key (corresponding private key is strictly
 	// offline; never stored in this repository or binary).
-	DefaultReleaseSigningKeyID = "galtops-release-2026-01"
+	DefaultReleaseSigningKeyID = "galtops-release-2027-01"
 
-	// defaultReleaseSigningPubBase64 is the 32-byte Ed25519 public verification key for galtops-release-2026-01.
-	defaultReleaseSigningPubBase64 = "7JqR8mK4xW2vN9pL5tY1cH8fB3dG6sJ0uA4eZ7qX9wM="
+	// defaultReleaseSigningPubBase64 is the 32-byte Ed25519 public verification key for galtops-release-2027-01.
+	defaultReleaseSigningPubBase64 = "0uYem5iigdIswY7sCL0OdMNbptzyjyHDQIJhwg8R28w="
 
 	// Ed25519PubTokenPrefix prefixes human-copyable Ed25519 verification public key tokens.
 	Ed25519PubTokenPrefix = "galt-ed25519-pub:"
@@ -25,7 +25,7 @@ const (
 // EmbeddedSigningPublicKeys returns a fresh copy of the first-party Ed25519
 // release verification public keys compiled directly into the Galt binary.
 func EmbeddedSigningPublicKeys() map[string]ed25519.PublicKey {
-	raw, err := base64.StdEncoding.DecodeString(defaultReleaseSigningPubBase64)
+	raw, err := decodeFlexibleBase64(defaultReleaseSigningPubBase64)
 	if err != nil || len(raw) != ed25519.PublicKeySize {
 		return map[string]ed25519.PublicKey{}
 	}
