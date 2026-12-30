@@ -1,0 +1,101 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: cloud-cloudflare
+  version: 0.1.0
+  capability_tag: cloud:cloudflare
+  description: Cloudflare DNS, Zero-Trust Tunnel (cloudflared), WAF Custom Rulesets, Workers (wrangler.toml), R2 zero-egress storage with lifecycle TTLs, and OpenTofu specialist.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: cloudflare-tunnel-r2-wrangler-and-waf-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import json, os, re, sys, tomllib
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform", ".galt"}
+          tf_files, toml_files, yaml_files, json_files = [], [], [], []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  low = fn.lower()
+                  if low.endswith((".tf", ".hcl")):
+                      tf_files.append(rel)
+                  elif low.endswith(".toml"):
+                      toml_files.append(rel)
+                  elif low.endswith((".yaml", ".yml")):
+                      yaml_files.append(rel)
+                  elif low.endswith(".json"):
+                      json_files.append(rel)
+          if not tf_files and not toml_files and not yaml_files and not json_files:
+              sys.stderr.write("no Cloudflare OpenTofu (.tf), Wrangler (.toml), Tunnel (.yaml), or JSON config found\n")
+              sys.exit(1)
+          for tp in toml_files:
+              with open(tp, "rb") as fh:
+                  try:
+                      doc = tomllib.load(fh)
+                  except Exception as exc:
+                      sys.stderr.write(f"invalid TOML in {tp}: {exc}\n")
+                      sys.exit(1)
+              if os.path.basename(tp).lower() == "wrangler.toml":
+                  if not doc.get("name") or not doc.get("compatibility_date"):
+                      sys.stderr.write(f"{tp}: wrangler.toml requires both 'name' and 'compatibility_date'\n")
+                      sys.exit(1)
+          for tfp in tf_files:
+              with open(tfp, "r", encoding="utf-8", errors="replace") as fh:
+                  txt = fh.read()
+              if re.search(r'\bssl\s*=\s*"(?:off|flexible)"', txt):
+                  sys.stderr.write(f"{tfp}: insecure Cloudflare ssl mode off/flexible forbidden (require strict / full)\n")
+                  sys.exit(1)
+              if re.search(r"cloudflare_page_rule\b", txt) and "# galt:allow-legacy-pagerule" not in txt:
+                  sys.stderr.write(f"{tfp}: deprecated cloudflare_page_rule resource detected (use cloudflare_ruleset)\n")
+                  sys.exit(1)
+          if yaml is not None:
+              for yp in yaml_files:
+                  with open(yp, "r", encoding="utf-8", errors="replace") as fh:
+                      try:
+                          docs = list(yaml.safe_load_all(fh))
+                      except Exception as exc:
+                          sys.stderr.write(f"invalid YAML in {yp}: {exc}\n")
+                          sys.exit(1)
+                  for doc in docs:
+                      if isinstance(doc, dict) and "tunnel" in doc and isinstance(doc.get("ingress"), list):
+                          ing = doc["ingress"]
+                          if not ing or not isinstance(ing[-1], dict) or "hostname" in ing[-1] or not str(ing[-1].get("service", "")).startswith("http_status:"):
+                              sys.stderr.write(f"{yp}: cloudflared ingress[] MUST end with a catch-all 'service: http_status:404' rule without hostname\n")
+                              sys.exit(1)
+      required: true

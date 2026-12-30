@@ -385,6 +385,10 @@ func TestShadowOverlayDeletionsListSearchReadAndCheckpointUndo(t *testing.T) {
 	if err != nil || !strings.Contains(blockedRead, "REDACTED_CREDENTIAL_FILE") || ws.SensitiveReadsBlocked() != 1 {
 		t.Fatalf("expected .vagrant private_key read to be blocked, got out=%q err=%v count=%d", blockedRead, err, ws.SensitiveReadsBlocked())
 	}
+	blockedSearch, err := ws.Call(ctx, "search_text", `{"pattern":".*","subpath":".env"}`)
+	if err != nil || !strings.Contains(blockedSearch, "REDACTED_CREDENTIAL_FILE") || ws.SensitiveReadsBlocked() != 2 {
+		t.Fatalf("expected direct search_text on .env to be blocked without existence oracle, got out=%q err=%v count=%d", blockedSearch, err, ws.SensitiveReadsBlocked())
+	}
 
 	// 2. Verify >64 KiB line scans cleanly in search_text.
 	longMatch, err := ws.Call(ctx, "search_text", `{"pattern":"LONG_LINE_TARGET"}`)

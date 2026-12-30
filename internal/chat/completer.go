@@ -629,6 +629,54 @@ func InferTagFromPrompt(prompt string, cartridgeDirs []string) string {
 			keywords: []string{"openbao", "hashicorp vault", "vault server", "kv-v2", "kv v2", "/v1/sys/health", "/v1/secret/data", "x-vault-token", "bao server"},
 		},
 		{
+			tag:      "triage:alerts",
+			keywords: []string{"oomkilled", "exitcode 137", "alertmanager webhook", "pagerduty", "nagios ", "datadog alert", "incident rca", "crashloopbackoff alert"},
+		},
+		{
+			tag:      "obs:stack",
+			keywords: []string{"prometheus", "victoriametrics", "alertmanager", "opentelemetry", "otelcol", "loki", "grafana dashboard", "promql", "burn-rate slo"},
+		},
+		{
+			tag:      "finops:budget",
+			keywords: []string{"finops", "budgetconstraints", "monthly_ceiling_usd", "bill of materials", "cost reduction", "nat gateway cost", "egress cost"},
+		},
+		{
+			tag:      "discover:network",
+			keywords: []string{"cidr overlap", "subnet plan", "docker-user", "split-horizon dns", "network topology audit", "exposed ports"},
+		},
+		{
+			tag:      "discover:infra",
+			keywords: []string{"infrafacts", "infrastructure discovery", "inventory discovery", "risk register", "--emit-facts"},
+		},
+		{
+			tag:      "cloud:cloudflare",
+			keywords: []string{"cloudflare", "wrangler.toml", "cloudflared", "r2 bucket", "cloudflare_ruleset", "cfargotunnel"},
+		},
+		{
+			tag:      "cloud:digitalocean",
+			keywords: []string{"digitalocean", "droplet", "doks", "digitalocean_firewall", "digitalocean_vpc", "spaces bucket"},
+		},
+		{
+			tag:      "cloud:aws",
+			keywords: []string{"aws_vpc", "aws_s3_bucket", "aws_iam", "irsa", "eks pod identity", "secretsmanager", "imdsv2", "aws_sqs"},
+		},
+		{
+			tag:      "cloud:gcp",
+			keywords: []string{"workload identity federation", "google_compute", "google_sql", "gke ", "cloud run", "google_storage_bucket"},
+		},
+		{
+			tag:      "cloud:azure",
+			keywords: []string{"azurerm_", "aks ", "entra id", "key vault", "private endpoint", "flexible server"},
+		},
+		{
+			tag:      "db:postgres",
+			keywords: []string{"postgresql.conf", "pg_hba.conf", "pgbouncer", "patroni", "create index concurrently", "autovacuum", "scram-sha-256", "barman", "pgbackrest"},
+		},
+		{
+			tag:      "cicd:pipelines",
+			keywords: []string{"github actions", ".github/workflows", ".gitlab-ci.yml", "jenkinsfile", "pull_request_target", "runnerscaleset"},
+		},
+		{
 			tag:      "config:ansible",
 			keywords: []string{"ansible", "playbook", "ansible-playbook", "roles/", "group_vars", "inventory.ini"},
 		},

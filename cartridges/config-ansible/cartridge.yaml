@@ -148,7 +148,147 @@ verification:
               sys.stderr.write("no top-level Ansible playbook found (expected site.yml, playbook.yaml, playbooks/*.yml, or top-level YAML list with hosts/import_playbook)\n")
               sys.exit(1)
           real_invs = [i for i in invs if i != "localhost,"]
+          bad_magic = {
+              "ansible_play_host": "inventory_hostname (or ansible_play_hosts list)",
+              "ansible_host_name": "inventory_hostname (or ansible_facts['hostname'])",
+              "inventory_host": "inventory_hostname",
+          }
           for pb in candidates:
+              with open(pb, "r", encoding="utf-8", errors="replace") as fh:
+                  pb_txt = fh.read()
+              pb_uncommented = "\n".join(ln for ln in pb_txt.splitlines() if not ln.lstrip().startswith("#"))
+              for bad_var, replacement in bad_magic.items():
+                  if re.search(r"\{\{[^}]*\b" + re.escape(bad_var) + r"\b[^}]*\}\}", pb_uncommented):
+                      sys.stderr.write(f"{pb}: undefined Ansible variable '{bad_var}' in Jinja2 expression — use {replacement}\n")
+                      sys.exit(1)
+              if re.search(r"(?im)^\s*gather_facts\s*:\s*(?:false|no)\s*$", pb_uncommented) and not re.search(r"\bansible\.builtin\.(?:setup|gather_facts)\b", pb_uncommented):
+                  for gf_expr in re.findall(r"\{\{([^}]+)\}\}", pb_uncommented):
+                      if "default(" in gf_expr or "is defined" in gf_expr:
+                          continue
+                      m_fact = re.search(r"\b(ansible_(?:hostname|fqdn|os_family|distribution|default_ipv4|facts))\b", gf_expr)
+                      if m_fact:
+                          sys.stderr.write(f"{pb}: play sets gather_facts: false but references '{m_fact.group(1)}' without default()/gather_facts\n")
+                          sys.exit(1)
+              try:
+                  import yaml as _yaml
+                  pb_docs = _yaml.safe_load(pb_txt)
+              except Exception:
+                  pb_docs = None
+              if isinstance(pb_docs, list):
+                  def _flatten_tasks(items):
+                      out = []
+                      for t in (items or []):
+                          if isinstance(t, dict):
+                              out.append(t)
+                              for bk in ("block", "rescue", "always"):
+                                  if isinstance(t.get(bk), list):
+                                      out.extend(_flatten_tasks(t[bk]))
+                      return out
+                  def _resolve_var(raw_val, pvars):
+                      if not isinstance(raw_val, str):
+                          return ""
+                      def _sub(m):
+                          vn = m.group(1).strip()
+                          return str(pvars[vn]) if isinstance(pvars.get(vn), str) else m.group(0)
+                      return re.sub(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}", _sub, raw_val).strip()
+                  for play in pb_docs:
+                      if not isinstance(play, dict):
+                          continue
+                      pvars = play.get("vars") if isinstance(play.get("vars"), dict) else {}
+                      play_dump = str(play)
+                      tasks_list = _flatten_tasks((play.get("pre_tasks") or []) + (play.get("tasks") or []) + (play.get("post_tasks") or []))
+                      tasks_dump = str(tasks_list)
+                      if "/etc/systemd/system/" in play_dump and "'state': 'started'" in tasks_dump:
+                          has_reload = ("flush_handlers" in tasks_dump or "'daemon_reload': True" in tasks_dump or "'daemon_reload': 'true'" in tasks_dump or "'daemon_reload': 'yes'" in tasks_dump or "daemon-reload" in tasks_dump)
+                          if not has_reload:
+                              sys.stderr.write(f"{pb}: play modifies /etc/systemd/system/*.service and asserts systemd state: started without reloading systemd first — add 'ansible.builtin.meta: flush_handlers' (or inline daemon_reload: true) before asserting state: started\n")
+                              sys.exit(1)
+                          if "'state': 'restarted'" not in play_dump and "systemctl restart" not in play_dump:
+                              sys.stderr.write(f"{pb}: play modifies /etc/systemd/system/*.service without any 'state: restarted' handler/task — already-running services (e.g. bind-address changes) must be restarted when their unit file changes\n")
+                              sys.exit(1)
+                      ensured_dirs = set()
+                      valid_gather_subsets = {
+                          "all", "min", "all_ipv4_addresses", "all_ipv6_addresses", "apparmor", "architecture",
+                          "caps", "chroot", "cmdline", "date_time", "default_ipv4", "default_ipv6", "devices",
+                          "distribution", "distribution_cpe_name", "distribution_major_version", "distribution_release",
+                          "distribution_version", "dns", "effective_group_ids", "effective_user_id", "env", "facter",
+                          "fibre_channel_wwn", "fips", "hardware", "interfaces", "is_chroot", "iscsi", "kernel",
+                          "kernel_version", "loadavg", "local", "lsb", "machine", "machine_id", "mounts", "network",
+                          "nvme", "ohai", "os_family", "pkg_mgr", "platform", "processor", "processor_cores",
+                          "processor_count", "python", "python_version", "real_user_id", "selinux", "service_mgr",
+                          "ssh_host_key_dsa_public", "ssh_host_key_ecdsa_public", "ssh_host_key_ed25519_public",
+                          "ssh_host_key_rsa_public", "ssh_host_pub_keys", "ssh_pub_keys", "system",
+                          "system_capabilities", "system_capabilities_enforced", "systemd", "user", "user_dir",
+                          "user_gecos", "user_gid", "user_id", "user_shell", "user_uid", "virtual",
+                          "virtualization_role", "virtualization_tech_guest", "virtualization_tech_host", "virtualization_type",
+                      }
+                      def _check_gather_subset(gs_val):
+                          items = gs_val if isinstance(gs_val, list) else ([gs_val] if isinstance(gs_val, str) else [])
+                          for gs in items:
+                              if isinstance(gs, str) and "{{" not in gs:
+                                  tok = gs.strip().lstrip("!")
+                                  if tok and tok not in valid_gather_subsets:
+                                      sys.stderr.write(f"{pb}: invalid Ansible gather_subset '{gs}' — use 'os_family', 'distribution', 'min', 'network', 'hardware', etc.\n")
+                                      sys.exit(1)
+                      _check_gather_subset(play.get("gather_subset"))
+                      for t in tasks_list:
+                          sf_mod = t.get("ansible.builtin.setup") or t.get("setup") or t.get("ansible.builtin.gather_facts") or t.get("gather_facts")
+                          if isinstance(sf_mod, dict):
+                              _check_gather_subset(sf_mod.get("gather_subset"))
+                          fmod = t.get("ansible.builtin.file") or t.get("file")
+                          if isinstance(fmod, dict) and fmod.get("state") == "directory":
+                              raw_dp = fmod.get("path") or fmod.get("dest") or ""
+                              dp = _resolve_var(raw_dp, pvars).rstrip("/")
+                              if dp and "{{" not in dp:
+                                  ensured_dirs.add(dp)
+                              for lk in ("loop", "with_items"):
+                                  if isinstance(t.get(lk), list):
+                                      for li in t[lk]:
+                                          if isinstance(li, str):
+                                              ldp = _resolve_var(li, pvars).rstrip("/")
+                                              if ldp:
+                                                  ensured_dirs.add(ldp)
+                                          elif isinstance(li, dict):
+                                              for dv in li.values():
+                                                  if isinstance(dv, str):
+                                                      ldp = _resolve_var(dv, pvars).rstrip("/")
+                                                      if ldp:
+                                                          ensured_dirs.add(ldp)
+                      for t in tasks_list:
+                          r_mod = t.get("ansible.builtin.replace") or t.get("replace")
+                          if isinstance(r_mod, dict):
+                              for sk in ("path", "dest", "regexp", "replace"):
+                                  if r_mod.get(sk) is not None and not isinstance(r_mod.get(sk), str):
+                                      sys.stderr.write(f"{pb}: ansible.builtin.replace '{sk}' must be a string (got {type(r_mod.get(sk)).__name__}) — use loop: or ansible.builtin.copy for multiple replacements\n")
+                                      sys.exit(1)
+                          li_mod = t.get("ansible.builtin.lineinfile") or t.get("lineinfile")
+                          if isinstance(li_mod, dict):
+                              for sk in ("path", "dest", "regexp", "line"):
+                                  if li_mod.get(sk) is not None and not isinstance(li_mod.get(sk), str):
+                                      sys.stderr.write(f"{pb}: ansible.builtin.lineinfile '{sk}' must be a string (got {type(li_mod.get(sk)).__name__}) — use loop: or ansible.builtin.copy for multiple lines\n")
+                                      sys.exit(1)
+                              li_dest = _resolve_var(li_mod.get("path") or li_mod.get("dest") or "", pvars)
+                              li_line = (li_mod.get("line") or "").strip()
+                              if li_dest.endswith(".service") and re.match(r"^(?:Environment|EnvironmentFile|ExecStart|ExecStartPre|ExecStartPost|ExecReload|ExecStop|Restart|RestartSec|User|Group|WorkingDirectory|Limit[A-Z]+|Type|KillMode|Timeout\w*)\s*=", li_line):
+                                  ia = str(li_mod.get("insertafter") or "").strip()
+                                  ib = str(li_mod.get("insertbefore") or "").strip()
+                                  if (not ia or ia.upper() == "EOF") and not ib:
+                                      sys.stderr.write(f"{pb}: ansible.builtin.lineinfile on '{li_dest}' adds [Service] directive '{li_line.split('=')[0]}=' without insertafter: '^\\[Service\\]' — default EOF appends under [Install] where systemd ignores [Service] keys (set insertafter: '^\\[Service\\]' or rewrite the unit with ansible.builtin.copy)\n")
+                                      sys.exit(1)
+                          cp_mod = t.get("ansible.builtin.copy") or t.get("copy")
+                          if isinstance(cp_mod, dict):
+                              for sk in ("dest", "src", "content"):
+                                  if cp_mod.get(sk) is not None and not isinstance(cp_mod.get(sk), str):
+                                      sys.stderr.write(f"{pb}: ansible.builtin.copy '{sk}' must be a string (got {type(cp_mod.get(sk)).__name__})\n")
+                                      sys.exit(1)
+                          for mk in ("ansible.builtin.copy", "copy", "ansible.builtin.template", "template", "ansible.builtin.blockinfile", "blockinfile", "ansible.builtin.lineinfile", "lineinfile"):
+                              margs = t.get(mk)
+                              if isinstance(margs, dict):
+                                  dest = _resolve_var(margs.get("dest") or margs.get("path") or "", pvars)
+                                  parent = os.path.dirname(dest).rstrip("/")
+                                  if parent.endswith((".conf.d", ".service.d")) and "{{" not in parent and parent not in ensured_dirs:
+                                      sys.stderr.write(f"{pb}: task writes drop-in '{dest}' without creating parent directory '{parent}' first via ansible.builtin.file (state: directory)\n")
+                                      sys.exit(1)
               pb_env = env_for_playbook(pb)
               for inv in invs:
                   rc = subprocess.call(["ansible-playbook", "-i", inv, "--syntax-check", pb], env=pb_env)

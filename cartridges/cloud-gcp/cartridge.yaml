@@ -1,0 +1,93 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: cloud-gcp
+  version: 0.1.0
+  capability_tag: cloud:gcp
+  description: Google Cloud Platform architecture, keyless Workload Identity Federation, VPC/Private Service Connect, GKE, Cloud SQL, Cloud Run, and OpenTofu specialist.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: gcp-opentofu-wif-and-iam-guardrail-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import json, os, re, shutil, subprocess, sys
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform", ".galt"}
+          tf_files, json_files, yaml_files = [], [], []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  low = fn.lower()
+                  if low.endswith((".tf", ".hcl")):
+                      tf_files.append(rel)
+                  elif low.endswith(".json"):
+                      json_files.append(rel)
+                  elif low.endswith((".yaml", ".yml")):
+                      yaml_files.append(rel)
+          if not tf_files and not json_files and not yaml_files:
+              sys.stderr.write("no GCP OpenTofu (.tf/.hcl), JSON, or YAML files found\n")
+              sys.exit(1)
+          for tfp in tf_files:
+              with open(tfp, "r", encoding="utf-8", errors="replace") as fh:
+                  txt = fh.read()
+              if "# galt:allow-sa-key" not in txt and re.search(r'resource\s+"google_service_account_key"', txt):
+                  sys.stderr.write(f"{tfp}: static google_service_account_key forbidden (use Workload Identity Federation)\n")
+                  sys.exit(1)
+              if "# galt:allow-primitive-role" not in txt and re.search(r'"roles/(?:owner|editor)"', txt):
+                  sys.stderr.write(f"{tfp}: primitive GCP IAM role roles/owner or roles/editor forbidden (use predefined least-privilege roles)\n")
+                  sys.exit(1)
+              if "# galt:allow-public-mgmt" not in txt:
+                  # Inspect each top-level resource block separately so sibling 443 and 22 firewall resources never cross-match
+                  for res_blk in re.split(r'\n(?=resource\s+")', txt):
+                      if "0.0.0.0/0" in res_blk and re.search(r'ports\s*=\s*\[[^\]]*"(?:22|3389|5432|3306|6379)"', res_blk):
+                          sys.stderr.write(f"{tfp}: GCP firewall opens sensitive management/DB port to 0.0.0.0/0 (use IAP 35.235.240.0/20 or internal VPC ranges)\n")
+                          sys.exit(1)
+          for jp in json_files:
+              with open(jp, "r", encoding="utf-8", errors="replace") as fh:
+                  try:
+                      doc = json.load(fh)
+                  except Exception as exc:
+                      sys.stderr.write(f"invalid JSON in {jp}: {exc}\n")
+                      sys.exit(1)
+              if isinstance(doc, dict) and doc.get("type") == "service_account" and "private_key" in doc:
+                  sys.stderr.write(f"{jp}: exported GCP service account private_key JSON file forbidden in workspace\n")
+                  sys.exit(1)
+          tofu_bin = shutil.which("tofu") or os.path.expanduser("~/.local/share/mise/shims/tofu")
+          tf_only = [p for p in tf_files if p.endswith(".tf")]
+          if tf_only and os.path.isfile(tofu_bin) and os.access(tofu_bin, os.X_OK):
+              proc = subprocess.run([tofu_bin, "fmt", "-check", "-diff", "-recursive"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              if proc.returncode != 0:
+                  sys.stderr.write(f"tofu fmt -check failed:\n{proc.stdout}\n")
+                  sys.exit(proc.returncode)
+      required: true

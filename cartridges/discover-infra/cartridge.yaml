@@ -1,0 +1,101 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: discover-infra
+  version: 0.1.0
+  capability_tag: discover:infra
+  description: Environment-adaptive infrastructure, Linux host, container, and Kubernetes discovery specialist producing validated galtops.com/v1alpha1 InfraFacts inventories and prioritized risk registers.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: infra-facts-and-discovery-audit-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import json, os, re, sys
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform", ".galt"}
+          json_files, yaml_files, md_files = [], [], []
+          secret_re = re.compile(r"(AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-(?:ant|proj)-[A-Za-z0-9_-]{20,}|(?:postgres|postgresql|mysql|redis|mongodb(?:\+srv)?)://[^/\s:@]+:[^@\s\"'`]+@)")
+          allowed_facts_keys = {
+              "apiVersion", "kind", "generated_at", "source_cartridge", "environment",
+              "summary", "clouds", "compute", "kubernetes", "networks", "datastores",
+              "workloads", "observability", "risks", "metadata",
+          }
+          list_facts_keys = {"clouds", "compute", "kubernetes", "networks", "datastores", "workloads", "risks"}
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  low = fn.lower()
+                  if low.endswith(".json"):
+                      json_files.append(rel)
+                  elif low.endswith((".yaml", ".yml")):
+                      yaml_files.append(rel)
+                  elif low.endswith(".md"):
+                      md_files.append(rel)
+          if not json_files and not yaml_files and not md_files:
+              sys.stderr.write("no discovery inventory (.json/.yaml) or audit report (.md) found in workspace\n")
+              sys.exit(1)
+          for p in json_files + yaml_files + md_files:
+              with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                  txt = fh.read()
+              m = secret_re.search(txt)
+              if m:
+                  sys.stderr.write(f"unredacted credential/secret pattern found in discovery output {p}\n")
+                  sys.exit(1)
+          for jp in json_files:
+              with open(jp, "r", encoding="utf-8", errors="replace") as fh:
+                  try:
+                      doc = json.load(fh)
+                  except Exception as exc:
+                      sys.stderr.write(f"invalid JSON in {jp}: {exc}\n")
+                      sys.exit(1)
+              if isinstance(doc, dict) and doc.get("kind") == "InfraFacts":
+                  if doc.get("apiVersion") != "galtops.com/v1alpha1":
+                      sys.stderr.write(f"{jp}: InfraFacts requires apiVersion 'galtops.com/v1alpha1'\n")
+                      sys.exit(1)
+                  unknown = set(doc.keys()) - allowed_facts_keys
+                  if unknown:
+                      sys.stderr.write(f"{jp}: unknown top-level InfraFacts field(s): {sorted(unknown)}\n")
+                      sys.exit(1)
+                  for lk in sorted(list_facts_keys):
+                      if doc.get(lk) is not None and not isinstance(doc.get(lk), list):
+                          sys.stderr.write(f"{jp}: top-level InfraFacts field '{lk}' must be a JSON array ([]), got {type(doc.get(lk)).__name__}\n")
+                          sys.exit(1)
+                  if doc.get("metadata") is not None and not isinstance(doc.get("metadata"), dict):
+                      sys.stderr.write(f"{jp}: top-level InfraFacts field 'metadata' must be a JSON object ({{}})\n")
+                      sys.exit(1)
+                  for r in doc.get("risks") or []:
+                      if not isinstance(r, dict) or r.get("severity") not in {"critical", "high", "medium", "low", "info"}:
+                          sys.stderr.write(f"{jp}: every risks[] entry must specify severity in {{critical, high, medium, low, info}}\n")
+                          sys.exit(1)
+      required: true

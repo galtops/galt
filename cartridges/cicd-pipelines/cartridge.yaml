@@ -1,0 +1,92 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: cicd-pipelines
+  version: 0.1.0
+  capability_tag: cicd:pipelines
+  description: Hardened CI/CD pipeline specialist for GitHub Actions (and self-hosted ARC scale sets), GitLab CI, and Jenkins Declarative Pipelines with native galt --ci SARIF/JUnit/diff gates.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: cicd-github-actions-gitlab-and-jenkins-security-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import os, re, sys
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform", ".galt"}
+          yaml_files, jenkins_files = [], []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and (d == ".github" or not d.startswith(".")))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  low = fn.lower()
+                  if low.endswith((".yml", ".yaml")):
+                      yaml_files.append(rel)
+                  elif fn == "Jenkinsfile" or low.endswith(".jenkinsfile") or low.startswith("jenkinsfile"):
+                      jenkins_files.append(rel)
+          if not yaml_files and not jenkins_files:
+              sys.stderr.write("no CI/CD workflow (.yml/.yaml) or Jenkinsfile found in workspace\n")
+              sys.exit(1)
+          inj_re = re.compile(r"\$\{\{\s*github\.event\.(?:issue\.title|issue\.body|pull_request\.title|pull_request\.body|comment\.body|head_commit\.message)")
+          floating_uses_re = re.compile(r"^\s*-?\s*uses:\s*([^@\s#]+)@(main|master|latest|HEAD)\b", re.MULTILINE)
+          for yp in yaml_files:
+              with open(yp, "r", encoding="utf-8", errors="replace") as fh:
+                  txt = fh.read()
+              if yaml is not None:
+                  try:
+                      docs = list(yaml.safe_load_all(txt))
+                  except Exception as exc:
+                      sys.stderr.write(f"invalid YAML in {yp}: {exc}\n")
+                      sys.exit(1)
+              is_gha = ".github/workflows" in yp or ("jobs:" in txt and "steps:" in txt)
+              if is_gha:
+                  m_float = floating_uses_re.search(txt)
+                  if m_float:
+                      sys.stderr.write(f"{yp}: unpinned floating GitHub Action ref '{m_float.group(1)}@{m_float.group(2)}' forbidden (pin to commit SHA or release tag)\n")
+                      sys.exit(1)
+                  if "pull_request_target" in txt and re.search(r"ref:\s*\$\{\{\s*github\.event\.pull_request\.head\.", txt):
+                      sys.stderr.write(f"{yp}: critical pwn-request vulnerability (pull_request_target checking out untrusted PR head)\n")
+                      sys.exit(1)
+                  if inj_re.search(txt) and "env:" not in txt:
+                      sys.stderr.write(f"{yp}: untrusted github.event.* title/body interpolated directly without env: variable binding\n")
+                      sys.exit(1)
+          for jf in jenkins_files:
+              with open(jf, "r", encoding="utf-8", errors="replace") as fh:
+                  txt = fh.read()
+              if "pipeline" not in txt or "stages" not in txt or txt.count("{") != txt.count("}"):
+                  sys.stderr.write(f"{jf}: Jenkinsfile must define a balanced declarative 'pipeline {{ ... stages {{ ... }} }}' block\n")
+                  sys.exit(1)
+      required: true

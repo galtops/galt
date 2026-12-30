@@ -274,12 +274,12 @@ providers:
 	if err != nil {
 		t.Fatalf("galt init --commercial: %v", err)
 	}
-	if !strings.Contains(outInit, "Starter Cache: 12 Cartridge(s) pre-seeded") {
-		t.Fatalf("expected galt init to pre-seed all 12 base Cartridges out of the box, got:\n%s", outInit)
+	if !strings.Contains(outInit, "Starter Cache: 24 Cartridge(s) pre-seeded") {
+		t.Fatalf("expected galt init to pre-seed all 24 base Cartridges out of the box, got:\n%s", outInit)
 	}
 
-	// Verify Run #1 cold-start UX on Core Ops Cartridges (`ops:containers`, `ops:linux`,
-	// `iac:opentofu`, `config:ansible`, `sec:vault`, `k8s:helm-kustomize`) immediately returns pre-seeded clean-room cache hits!
+	// Verify Run #1 cold-start UX across all core & Wave-C Ops/Cloud/DB/Obs/Triage Cartridges
+	// immediately returns pre-seeded clean-room cache hits!
 	for _, opsQuery := range []struct {
 		tag   string
 		query string
@@ -291,6 +291,16 @@ providers:
 		{tag: "config:ansible", query: "haproxy backup rescue rollback", want: "Block-rescue config deployment"},
 		{tag: "sec:vault", query: "openbao kv-v2 health", want: "OpenBao"},
 		{tag: "k8s:helm-kustomize", query: "262KiB last-applied-configuration server-side", want: "262KiB"},
+		{tag: "discover:infra", query: "cgroups systemd InfraFacts", want: "Cross-distro Linux host"},
+		{tag: "discover:network", query: "DOCKER-USER nftables bridge", want: "DOCKER-USER"},
+		{tag: "finops:budget", query: "NAT Gateway egress BudgetConstraints", want: "NAT Gateway"},
+		{tag: "cloud:aws", query: "PublicAccessBlock SSE-KMS S3", want: "Hardened private S3 bucket"},
+		{tag: "cloud:cloudflare", query: "R2 lifecycle zero-egress", want: "Cloudflare R2"},
+		{tag: "cloud:digitalocean", query: "Droplet Cloud Firewall VPC", want: "DigitalOcean VPC"},
+		{tag: "obs:stack", query: "OpenTelemetry memory_limiter", want: "memory_limiter"},
+		{tag: "triage:alerts", query: "exitCode 137 OOMKilled", want: "OOMKilled"},
+		{tag: "db:postgres", query: "lock_timeout CONCURRENTLY", want: "CONCURRENTLY"},
+		{tag: "cicd:pipelines", query: "SARIF pull_request_target", want: "GitHub Actions"},
 	} {
 		searchOut, _, sErr := runWithStdin("", "cache", "search", opsQuery.query, "--tag", opsQuery.tag, "--config-dir", cfgDir, "--env-file", envFile, "--no-embed")
 		if sErr != nil {

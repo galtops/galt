@@ -11,7 +11,8 @@ Build the static zero-CGO binary (`mise` Go 1.27) and inspect the 4-track versio
 mise run build
 # Produces statically linked ./bin/galt (zero CGO / libc dependencies)
 ./bin/galt --version        # 100% filesystem-free single-line SemVer 2.0.0 (-v is reserved for verbose logging)
-./bin/galt version --json   # Zero-side-effect SQLite header probe, schema v4, envelope & signing key capabilities
+./bin/galt version --json   # Zero-side-effect SQLite header probe, schema v5, envelope & signing key capabilities
+./bin/galt doctor           # End-to-end provider, CA trust, Cartridge signature, and SQLite health check
 ```
 
 Out of the box, `galt init` configures standardized local **Ollama** (`http://localhost:11434/v1`) with zero external service dependency. If you also run a companion **GaltForge** instance (or any authenticated `/v1` gateway), configure its URL and key in `~/.config/galt/.env` (`0600`) or `~/.config/galt/providers.yaml`:
@@ -27,7 +28,7 @@ GALTFORGE_EMBED_DIM=1024
 # GALTFORGE_CA_CERT_B64=<base64-pem>
 ```
 
-Initialize your Galt state directory (`~/.config/galt` or `--config-dir <dir>` / `$GALT_HOME`), which auto-discovers and seeds all **12 Base Cartridges (Apache-2.0)** into the hybrid `FTS5` + `sqlite-vec` cache:
+Initialize your Galt state directory (`~/.config/galt` or `--config-dir <dir>` / `$GALT_HOME`), which auto-discovers and seeds all **24 Base Cartridges (Apache-2.0)** and **92 clean-room starter recipes** into the hybrid `FTS5` + `sqlite-vec` cache:
 ```bash
 ./bin/galt init
 # External/team/commercial workstations: pass `--commercial` to enforce 3-tier commercial_mode: true
@@ -37,16 +38,16 @@ Initialize your Galt state directory (`~/.config/galt` or `--config-dir <dir>` /
 ./bin/galt providers capabilities
 ```
 
-### The 12 Base Cartridges (Apache-2.0)
+### The 24 Base Cartridges (Apache-2.0)
 
-Every Base Cartridge ships with Day-1 domain routing, deterministic verification & drift guards, 2–5 clean-room starter recipes for routine fixes, and unlimited local compounding of your team's own verified fixes (`clean_room: true`, `trainable: true`):
+Every Base Cartridge ships with Day-1 domain routing, deterministic verification & drift guards, 3–5 clean-room starter recipes for routine fixes, and unlimited local compounding of your team's own verified fixes (`clean_room: true`, `trainable: true`):
 
-| Capability Tag | Directory | Verification Gates (`--verify`) | Optional MCP Tools (`tools.mcp.json`) |
+| Capability Tag | Directory | Verification Gates (`--verify`) | Optional MCP / Triggers |
 | :--- | :--- | :--- | :--- |
 | `ops:containers` | `cartridges/ops-containers` | `docker compose config -q` | `config_convert` |
 | `ops:linux` | `cartridges/ops-linux` | `bash -n` syntax validation | `net_cidr` |
 | `iac:opentofu` | `cartridges/iac-opentofu` | `tofu fmt -check -recursive`, `tofu validate` | — |
-| `config:ansible` | `cartridges/config-ansible` | `ansible-playbook --syntax-check site.yml` (optional) | `config_convert` |
+| `config:ansible` | `cartridges/config-ansible` | `ansible-playbook --syntax-check` | `config_convert` |
 | `k8s:tanka` | `cartridges/k8s-tanka` | `jsonnetfmt --test` / `tk eval` | — |
 | `k8s:helm-kustomize` | `cartridges/k8s-helm-kustomize` | Helm chart/Kustomize governance, `>262 KiB` SSA & `status.storedVersions` drift checks | — |
 | `sec:vault` | `cartridges/sec-vault` | OpenBao / Vault HCL & KV-v2 declarative validation | — |
@@ -55,6 +56,18 @@ Every Base Cartridge ships with Day-1 domain routing, deterministic verification
 | `lang:go` | `cartridges/lang-go` | `go vet ./...`, `go test -race ./...` | `code_validate` |
 | `lang:python` | `cartridges/lang-python` | `python3 -m compileall -q .`, `python3 -m unittest discover -q` | `code_validate` |
 | `lang:rust` | `cartridges/lang-rust` | `cargo check`, `cargo clippy -- -D warnings`, `cargo test` | — |
+| `discover:infra` | `cartridges/discover-infra` | `galtops.com/v1alpha1` `InfraFacts` schema, severity & zero-secret audit | — |
+| `discover:network` | `cartridges/discover-network` | RFC1918/IPv6 CIDR overlap, wildcard exposure & egress SPOF verification | — |
+| `finops:budget` | `cartridges/finops-budget` | `BudgetConstraints` schema & exact BOM `line_items` sum `<= monthly_ceiling_usd` | — |
+| `cloud:aws` | `cartridges/cloud-aws` | Least-privilege IAM, leaf-block SG `22`/`3389` `0.0.0.0/0` block, `tofu fmt` | — |
+| `cloud:gcp` | `cartridges/cloud-gcp` | Custom SA + no `roles/owner`/`roles/editor`, firewall leaf-block `22`/`3389`, `tofu fmt` | — |
+| `cloud:azure` | `cartridges/cloud-azure` | Managed Identity + NSG `22`/`3389` wildcard block + Storage HTTPS/public-blob guards, `tofu fmt` | — |
+| `cloud:cloudflare` | `cartridges/cloud-cloudflare` | Zero hardcoded tokens/keys, SSL `full`/`strict` (never `off`/`flexible`), R2 lifecycle | — |
+| `cloud:digitalocean` | `cartridges/cloud-digitalocean` | VPC-scoped DB/Droplet firewall leaf-block `22`/`5432`/`6379` guards, `tofu fmt` | — |
+| `obs:stack` | `cartridges/obs-stack` | OTel Collector `memory_limiter` + `batch` + `service.pipelines`, non-empty PromQL `expr` | `alertmanager` |
+| `triage:alerts` | `cartridges/triage-alerts` | Zero-secret incident ticket/runbook structure & multi-vendor `--event-file` triage | `alertmanager`, `grafana`, `datadog`, `nagios`, `slack` |
+| `db:postgres` | `cartridges/db-postgres` | `pg_hba.conf` `trust`/`password` block, `lock_timeout` + outside-tx `CONCURRENTLY` SQL checks | — |
+| `cicd:pipelines` | `cartridges/cicd-pipelines` | Unpinned action/image `:latest` block, GitHub `${{ }}` `run:` injection guard, explicit `permissions:` | — |
 
 > **Clean-Host Resolution (`internal/verify`):** Verification commands automatically inspect `<work-dir>/.venv/bin` and `~/.local/share/mise/shims` before `/usr/bin`, so project-local virtualenvs and `mise`-managed toolchains (`go`, `tofu`, `tk`, `jsonnetfmt`, `cargo`) resolve cleanly without global host installs.
 

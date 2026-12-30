@@ -443,6 +443,10 @@ func detectRawWorkspaceTag(workDir string) string {
 	hasDiagram := false
 	hasHelmKustomize := false
 	hasVault := false
+	hasCloudflare := false
+	hasPostgres := false
+	hasObs := false
+	hasCICD := false
 	for _, e := range entries {
 		name := e.Name()
 		if e.IsDir() {
@@ -451,6 +455,19 @@ func detectRawWorkspaceTag(workDir string) string {
 		}
 		names[name] = true
 		lower := strings.ToLower(name)
+		if lower == "wrangler.toml" || lower == "wrangler.json" || lower == "wrangler.jsonc" {
+			hasCloudflare = true
+		}
+		if lower == "postgresql.conf" || lower == "pg_hba.conf" || lower == "pgbouncer.ini" || strings.HasSuffix(lower, ".sql") {
+			hasPostgres = true
+		}
+		if lower == "prometheus.yml" || lower == "prometheus.yaml" || lower == "alertmanager.yml" || lower == "alertmanager.yaml" ||
+			strings.HasPrefix(lower, "otel-collector") || lower == "otelcol.yaml" {
+			hasObs = true
+		}
+		if name == "Jenkinsfile" || lower == ".gitlab-ci.yml" || lower == ".gitlab-ci.yaml" {
+			hasCICD = true
+		}
 		if name == "Chart.yaml" || lower == "kustomization.yaml" || lower == "kustomization.yml" ||
 			name == "Kustomization" || lower == "helmfile.yaml" || lower == "helmfile.yml" {
 			hasHelmKustomize = true
@@ -501,6 +518,14 @@ func detectRawWorkspaceTag(workDir string) string {
 		return "k8s:tanka"
 	case hasVault:
 		return "sec:vault"
+	case hasCloudflare:
+		return "cloud:cloudflare"
+	case hasObs:
+		return "obs:stack"
+	case hasPostgres && !names["go.mod"] && !hasPy:
+		return "db:postgres"
+	case hasCICD:
+		return "cicd:pipelines"
 	case names["terragrunt.hcl"] || hasTF:
 		return "iac:opentofu"
 	case hasContainer:

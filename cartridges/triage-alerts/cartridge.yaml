@@ -1,0 +1,173 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: triage-alerts
+  version: 0.1.0
+  capability_tag: triage:alerts
+  description: Event-driven incident triage and shadow-safe remediation specialist for Alertmanager, Grafana, Datadog, Nagios, PagerDuty, and Slack ops alerts (--event-file).
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+triggers:
+  - name: alertmanager-critical
+    source: alertmanager
+    match_labels:
+      severity: critical
+    extract_fields:
+      - status
+      - commonLabels.alertname
+      - commonLabels.namespace
+      - commonLabels.service
+      - commonLabels.severity
+      - commonAnnotations.summary
+      - commonAnnotations.description
+    dedup_key_fields:
+      - commonLabels.alertname
+      - commonLabels.namespace
+      - commonLabels.service
+    cooldown_seconds: 300
+    max_concurrency: 1
+    max_auto_attempts: 1
+    checkpoint_ttl_seconds: 3600
+    suggested_mode: shadow
+
+  - name: grafana-unified-alert
+    source: grafana
+    match_fields:
+      status: firing
+    extract_fields:
+      - status
+      - title
+      - commonLabels.alertname
+      - commonLabels.namespace
+      - message
+    dedup_key_fields:
+      - commonLabels.alertname
+      - commonLabels.namespace
+    cooldown_seconds: 300
+    max_concurrency: 1
+    suggested_mode: shadow
+
+  - name: datadog-monitor-alert
+    source: datadog
+    match_fields:
+      alert_transition: Triggered
+    extract_fields:
+      - alert_id
+      - alert_title
+      - alert_transition
+      - alert_metric
+      - hostname
+      - tags
+    dedup_key_fields:
+      - alert_id
+      - hostname
+    cooldown_seconds: 300
+    max_concurrency: 1
+    suggested_mode: shadow
+
+  - name: nagios-service-hard
+    source: nagios
+    match_fields:
+      state_type: HARD
+    extract_fields:
+      - host_name
+      - service_description
+      - service_state
+      - state_type
+      - service_output
+    dedup_key_fields:
+      - host_name
+      - service_description
+    cooldown_seconds: 300
+    max_concurrency: 1
+    suggested_mode: shadow
+
+  - name: slack-ops-triage
+    source: slack
+    extract_fields:
+      - team_domain
+      - channel_name
+      - command
+      - text
+    dedup_key_fields:
+      - channel_name
+      - text
+    cooldown_seconds: 60
+    max_concurrency: 1
+    suggested_mode: shadow
+
+verification:
+  sandbox: none
+  commands:
+    - name: incident-triage-remediation-and-rca-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import json, os, re, subprocess, sys
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform", ".galt"}
+          destructive_re = re.compile(r"(?i)\b(?:DROP\s+TABLE|DROP\s+DATABASE|TRUNCATE\s+TABLE|helm\s+uninstall|kubectl\s+delete\s+pvc|rm\s+-rf\s+/(?:\s|$))")
+          checked = 0
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  low = fn.lower()
+                  if not low.endswith((".json", ".yaml", ".yml", ".md", ".txt", ".sh", ".tf", ".sql", ".jsonnet", ".libsonnet")):
+                      continue
+                  checked += 1
+                  with open(rel, "r", encoding="utf-8", errors="replace") as fh:
+                      txt = fh.read()
+                  if destructive_re.search(txt):
+                      sys.stderr.write(f"{rel}: destructive data-loss command detected during automated alert triage\n")
+                      sys.exit(1)
+                  if low.endswith(".json"):
+                      try:
+                          json.loads(txt)
+                      except Exception as exc:
+                          sys.stderr.write(f"invalid JSON in {rel}: {exc}\n")
+                          sys.exit(1)
+                  elif low.endswith((".yaml", ".yml")) and yaml is not None and "templates" not in rel.split("/"):
+                      try:
+                          list(yaml.safe_load_all(txt))
+                      except Exception as exc:
+                          sys.stderr.write(f"invalid YAML in {rel}: {exc}\n")
+                          sys.exit(1)
+                  elif low.endswith(".sh"):
+                      rc = subprocess.call(["bash", "-n", rel])
+                      if rc != 0:
+                          sys.exit(rc)
+          if checked == 0:
+              sys.stderr.write("no workspace remediation or RCA artifact files found to verify\n")
+              sys.exit(1)
+      required: true

@@ -1,0 +1,158 @@
+apiVersion: galtops.com/v1alpha1
+kind: Cartridge
+
+metadata:
+  name: finops-budget
+  version: 0.1.0
+  capability_tag: finops:budget
+  description: FinOps architecture and cloud cost-modeling specialist translating InfraFacts and target budgets into mathematically verified bills-of-materials and galtops.com/v1alpha1 BudgetConstraints guardrails.
+  license: Apache-2.0
+  authors:
+    - name: community
+
+runtime:
+  mode: soft
+  base_socket: qwen3.5-9b-apache2
+  adapter_gguf: ""
+  min_context_tokens: 16384
+  preferred_local_models:
+    - qwen3.8:27b
+    - qwen3.6:35b
+    - gpt-oss:20b
+  escalation_allowed: true
+
+provenance:
+  clean_room: true
+  source_license: Apache-2.0
+  trainable: true
+
+prompt:
+  system_file: system.md
+  max_recipe_hints: 3
+
+recipes:
+  seed_file: recipes.jsonl
+
+verification:
+  sandbox: none
+  commands:
+    - name: finops-budget-constraints-and-bom-math-check
+      cmd:
+        - python3
+        - -c
+        - |
+          import json, math, os, sys
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+          skip = {".git", ".venv", ".vagrant", "vendor", "node_modules", ".terraform", ".galt"}
+          json_files, yaml_files, md_files = [], [], []
+          allowed_bc_keys = {
+              "apiVersion", "kind", "currency", "monthly_ceiling_usd", "alert_threshold_pct",
+              "target_cloud", "prefer_open_source", "allow_managed_services",
+              "prefer_spot_or_preemptible", "max_nat_gateways", "retention_days",
+              "compliance_frameworks", "hard_rules", "notes",
+          }
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+              for fn in sorted(files):
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  low = fn.lower()
+                  if low.endswith(".json"):
+                      json_files.append(rel)
+                  elif low.endswith((".yaml", ".yml")):
+                      yaml_files.append(rel)
+                  elif low.endswith(".md"):
+                      md_files.append(rel)
+          if not json_files and not yaml_files and not md_files:
+              sys.stderr.write("no FinOps BudgetConstraints (.yaml/.json), BOM (.json), or cost plan (.md) found\n")
+              sys.exit(1)
+          declared_ceilings = []
+          def validate_doc(doc, src):
+              if not isinstance(doc, dict):
+                  return
+              if doc.get("kind") == "BudgetConstraints":
+                  if doc.get("apiVersion") != "galtops.com/v1alpha1":
+                      sys.stderr.write(f"{src}: BudgetConstraints requires apiVersion 'galtops.com/v1alpha1'\n")
+                      sys.exit(1)
+                  unknown = set(doc.keys()) - allowed_bc_keys
+                  if unknown:
+                      sys.stderr.write(f"{src}: unknown BudgetConstraints field(s): {sorted(unknown)}\n")
+                      sys.exit(1)
+                  if "monthly_ceiling_usd" not in doc or isinstance(doc["monthly_ceiling_usd"], bool) or not isinstance(doc["monthly_ceiling_usd"], (int, float)):
+                      sys.stderr.write(f"{src}: monthly_ceiling_usd must be a non-negative number\n")
+                      sys.exit(1)
+                  ceil = float(doc.get("monthly_ceiling_usd", -1))
+                  if ceil < 0:
+                      sys.stderr.write(f"{src}: monthly_ceiling_usd must be >= 0\n")
+                      sys.exit(1)
+                  if doc.get("currency") is not None and (not isinstance(doc["currency"], str) or doc["currency"].strip().upper() != "USD"):
+                      sys.stderr.write(f"{src}: currency must be 'USD'\n")
+                      sys.exit(1)
+                  if doc.get("alert_threshold_pct") is not None:
+                      at = doc["alert_threshold_pct"]
+                      if isinstance(at, bool) or not isinstance(at, (int, float)) or float(at) < 0 or float(at) > 100:
+                          sys.stderr.write(f"{src}: alert_threshold_pct must be a number in [0, 100]\n")
+                          sys.exit(1)
+                  for bf in ("prefer_open_source", "allow_managed_services", "prefer_spot_or_preemptible"):
+                      if doc.get(bf) is not None and not isinstance(doc[bf], bool):
+                          sys.stderr.write(f"{src}: {bf} must be a boolean\n")
+                          sys.exit(1)
+                  if doc.get("max_nat_gateways") is not None:
+                      mn = doc["max_nat_gateways"]
+                      if isinstance(mn, bool) or not isinstance(mn, int) or mn < 0:
+                          sys.stderr.write(f"{src}: max_nat_gateways must be an integer >= 0\n")
+                          sys.exit(1)
+                  if doc.get("retention_days") is not None:
+                      rd = doc["retention_days"]
+                      if not isinstance(rd, dict) or (set(rd.keys()) - {"metrics", "logs", "traces", "backups"}):
+                          sys.stderr.write(f"{src}: retention_days must be a map with keys in {{metrics, logs, traces, backups}}\n")
+                          sys.exit(1)
+                      for rk, rv in rd.items():
+                          if isinstance(rv, bool) or not isinstance(rv, int) or rv < 0:
+                              sys.stderr.write(f"{src}: retention_days.{rk} must be an integer >= 0\n")
+                              sys.exit(1)
+                  for sf in ("notes", "target_cloud", "hard_rules", "compliance_frameworks"):
+                      if doc.get(sf) is not None:
+                          sv = doc[sf]
+                          if not isinstance(sv, str) and not (isinstance(sv, list) and all(isinstance(x, str) for x in sv)):
+                              sys.stderr.write(f"{src}: {sf} must be a string or list of strings\n")
+                              sys.exit(1)
+                  declared_ceilings.append(ceil)
+              if "line_items" in doc and isinstance(doc["line_items"], list):
+                  calc = 0.0
+                  for item in doc["line_items"]:
+                      c = float(item.get("monthly_usd", 0.0))
+                      if c < 0:
+                          sys.stderr.write(f"{src}: negative line_item monthly_usd {c}\n")
+                          sys.exit(1)
+                      calc += c
+                  if "total_monthly_usd" in doc:
+                      tot = float(doc["total_monthly_usd"])
+                      if abs(calc - tot) > 0.05:
+                          sys.stderr.write(f"{src}: BOM sum ({calc:.2f}) != total_monthly_usd ({tot:.2f})\n")
+                          sys.exit(1)
+                  if "monthly_ceiling_usd" in doc:
+                      ceil = float(doc["monthly_ceiling_usd"])
+                      if calc > ceil + 0.01:
+                          sys.stderr.write(f"{src}: BOM total (${calc:.2f}/mo) exceeds monthly_ceiling_usd (${ceil:.2f}/mo)\n")
+                          sys.exit(1)
+          for jp in json_files:
+              with open(jp, "r", encoding="utf-8", errors="replace") as fh:
+                  try:
+                      doc = json.load(fh)
+                  except Exception as exc:
+                      sys.stderr.write(f"invalid JSON in {jp}: {exc}\n")
+                      sys.exit(1)
+              validate_doc(doc, jp)
+          if yaml is not None:
+              for yp in yaml_files:
+                  with open(yp, "r", encoding="utf-8", errors="replace") as fh:
+                      try:
+                          for doc in yaml.safe_load_all(fh):
+                              validate_doc(doc, yp)
+                      except Exception as exc:
+                          sys.stderr.write(f"invalid YAML in {yp}: {exc}\n")
+                          sys.exit(1)
+      required: true

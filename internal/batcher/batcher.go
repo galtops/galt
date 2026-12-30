@@ -1773,6 +1773,22 @@ func inferTagForPath(relPath string, available map[string]bool, fallback string)
 		if t, ok := pick("lang:rust"); ok {
 			return t
 		}
+	case base == "wrangler.toml":
+		if t, ok := pick("cloud:cloudflare"); ok {
+			return t
+		}
+	case base == "jenkinsfile" || base == ".gitlab-ci.yml" || strings.Contains(lower, ".github/workflows/"):
+		if t, ok := pick("cicd:pipelines"); ok {
+			return t
+		}
+	case base == "pg_hba.conf" || base == "postgresql.conf" || strings.HasSuffix(lower, ".sql"):
+		if t, ok := pick("db:postgres"); ok {
+			return t
+		}
+	case base == "prometheus.yml" || base == "prometheus.yaml" || base == "alertmanager.yml" || base == "alertmanager.yaml" || strings.HasPrefix(base, "otel-collector"):
+		if t, ok := pick("obs:stack"); ok {
+			return t
+		}
 	case base == "mise.toml" || strings.HasSuffix(lower, ".mise.toml"):
 		if t, ok := pick("ops:mise"); ok {
 			return t
