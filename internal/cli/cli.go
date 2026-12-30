@@ -22,6 +22,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"text/tabwriter"
 	"time"
 
@@ -29,6 +31,7 @@ import (
 	"github.com/galtops/galt/internal/batcher"
 	"github.com/galtops/galt/internal/brand"
 	"github.com/galtops/galt/internal/cartridge"
+	"github.com/galtops/galt/internal/facts"
 	"github.com/galtops/galt/internal/mcp"
 	"github.com/galtops/galt/internal/policy"
 	"github.com/galtops/galt/internal/provenance"
@@ -91,6 +94,12 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		return nil
 	case "version":
 		err = a.runVersion(ctx, args[1:])
+	case "doctor":
+		err = a.runDoctor(ctx, args[1:])
+	case "feedback":
+		err = a.runFeedback(ctx, args[1:])
+	case "telemetry":
+		err = a.runTelemetry(ctx, args[1:])
 	case "init":
 		err = a.runInit(ctx, args[1:])
 	case "auth":
@@ -145,6 +154,7 @@ func (a *App) printRootUsage() {
 Usage:
   %s [--version | -V]
   %s version [--short | --json] [--config-dir <dir>]
+  %s doctor [--json] [--offline] [--config-dir <dir>]
   %s init [--config-dir <dir>] [--providers <file>] [--commercial] [--cartridges-dir <dir>] [--no-seed]
   %s auth <status | set <provider|ENV_VAR> (<key>|--stdin) | unset <provider|ENV_VAR>>
   %s providers <list|capabilities [--json]|detect-context> [--config-dir <dir>] [--env-file <file>]
@@ -160,12 +170,14 @@ Usage:
   %s cache search "<query>" [--tag <capability_tag>] [--limit <n>] [--include-flagged] [--no-embed]
   %s tokenize --model <tag> [--file <path> | "<text>"] [--verify-oracle] [--config-dir <dir>]
   %s prune --work-dir <dir> [--prompt "<task>"] [--budget 8192] [--json] [--config-dir <dir>]
-  %s run --tag <capability_tag> (--prompt "<task>" | --prompt-file <file> | --event-file <alert.json>) [--trigger <name>] [--mode shadow|apply] [--auto-approve-verified] [--tier local|metered|architect] [--human off|auto|interactive|checkpoint] [--no-shield] [--agent] [--verify --work-dir <dir>] [--capture-recipe] [--dry-run]
+  %s run --tag <capability_tag> (--prompt "<task>" | --prompt-file <file> | --event-file <alert.json>) [--ci] [--output text|json|sarif|junit] [--report-out <file>] [--diff-out <file.patch>] [--facts <infra.json>] [--emit-facts <infra.json>] [--constraints <budget.yaml>] [--shell off|readonly|sandbox|prompt|auto] [--mode shadow|apply] [--auto-approve-verified] [--verify --work-dir <dir>]
   %s escalations [list|show <id>|dismiss <id>] [--all] [--json]
   %s resume <checkpoint_id> [--reply "<decision>" | --option <n> | --use-recommended | --escalate]
   %s undo [--work-dir <dir>] [--id <checkpoint_id>] [--list] [--force]   # filesystem-only checkpoint rollback
-  %s batch --goal "<task>" --work-dir <dir> [--concurrency <n>] [--architect auto|frontier|<id>] [--no-shield] [--verify] [--capture-recipe] [--dry-run]
-  %s chat [--work-dir <dir>] [--tag <domain:name>] [--mode apply|shadow] [--provider auto|auto_no_shield|local|metered|architect|<id>] [--no-shield] [--shell off|sandbox|prompt|auto] [--review off|tier-up|local|metered] [--human off|auto|interactive|checkpoint] [--no-warmup] [--verify]
+  %s batch --goal "<task>" --work-dir <dir> [--ci] [--output text|json|sarif|junit] [--report-out <file>] [--facts <infra.json>] [--constraints <budget.yaml>] [--concurrency <n>] [--verify] [--dry-run]
+  %s chat [--work-dir <dir>] [--tag <domain:name>] [--mode apply|shadow] [--provider auto|auto_no_shield|local|metered|architect|<id>] [--no-shield] [--shell off|readonly|sandbox|prompt|auto] [--review off|tier-up|local|metered] [--human off|auto|interactive|checkpoint] [--no-warmup] [--verify]
+  %s feedback <submit [--last | --exec <id>] [--note "..."] [--out <report.json>] [--dry-run] | send <report.json>>
+  %s telemetry <status|enable|disable|preview|flush|purge|rotate-id> [--json]
   %s diagram render (--file <in> | --source "<dsl>") -o <out.svg|.png> [--engine auto|mermaid|d2|graphviz|svg] [--format svg|png|both] [--theme light|dark|neutral]
   %s image generate --prompt "<text>" -o <out.png> [--provider <id>] [--model <tag>] [--size 1024x1024]
   %s mcp serve [--transport stdio|http] [--listen 127.0.0.1:9091] [--config-dir <dir>]
@@ -175,13 +187,13 @@ Usage:
 
 Base Cartridges (Apache-2.0): ops:containers, ops:linux, iac:opentofu, config:ansible, k8s:tanka, k8s:helm-kustomize, sec:vault, ops:mise, arch:diagrams (+ lang:go, lang:python, lang:rust)
 `,
-		brand.AppName, brand.AppName, brand.AppName, brand.AppName,
 		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,
 		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,
 		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,
 		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,
 		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,
-		brand.AppName, brand.AppName, brand.AppName,
+		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,
+		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,
 	)
 }
 
@@ -1277,16 +1289,28 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 	fs.SetOutput(a.Stderr)
 	var g globalOpts
 	var tag, prompt, promptFile, eventFile, triggerName, providerID, tier, model, workDir, cartridgeDir, sandboxMode, shellMode, reviewMode, humanMode, modeFlag, decisionFlag string
+	var outputFlag, reportOutPath, diffOutPath, factsPath, emitFactsPath, constraintsPath string
 	var dryRun, runVerify, noEmbed, useAgent, captureRecipe, requireMCP, noMCP, noShield, autoApproveVerified, allowPrereleaseFloor bool
+	var ciFlag, nonInteractiveFlag, showOutboundBrief bool
 	var maxTurns, pruneBudget, compactionBudget int
 	var autoApproveMinRRF float64
-	var delegationTimeout time.Duration
+	var delegationTimeout, runTimeout time.Duration
 	bindGlobalFlags(fs, &g)
 	fs.StringVar(&tag, "tag", "", "Required Cartridge capability_tag (e.g. lang:go)")
 	fs.StringVar(&prompt, "prompt", "", "Task prompt (or pass --prompt-file / --event-file)")
 	fs.StringVar(&promptFile, "prompt-file", "", "Optional path to UTF-8 file containing the multi-line task prompt")
 	fs.StringVar(&eventFile, "event-file", "", "Optional path to <=64KiB JSON alert/webhook triage payload (fenced & scrubbed)")
 	fs.StringVar(&triggerName, "trigger", "", "Optional Cartridge trigger name to match when --event-file is supplied")
+	fs.BoolVar(&ciFlag, "ci", false, "Enforce headless CI lock (zero stdin reads, stateless zero-init fallback, periodic stderr heartbeats)")
+	fs.BoolVar(&nonInteractiveFlag, "non-interactive", false, "Alias for --ci (guarantees zero stdin reads)")
+	fs.DurationVar(&runTimeout, "timeout", 0, "Optional hard wall-clock timeout for the entire run (e.g. 5m, 15m)")
+	fs.StringVar(&outputFlag, "output", OutputFormatText, "Stdout output format: text (default), json, sarif, or junit")
+	fs.StringVar(&reportOutPath, "report-out", "", "Optional file path to write machine-readable report (JSON by default, or matching --output)")
+	fs.StringVar(&diffOutPath, "diff-out", "", "Optional file path to write unified git-apply patch of staged Shadow Mode changes")
+	fs.StringVar(&factsPath, "facts", "", "Optional upstream InfraFacts JSON/YAML file (`galtops.com/v1alpha1`)")
+	fs.StringVar(&emitFactsPath, "emit-facts", "", "Optional output path to validate and write discovered InfraFacts JSON (`galtops.com/v1alpha1`)")
+	fs.StringVar(&constraintsPath, "constraints", "", "Optional FinOps BudgetConstraints YAML/JSON file (`galtops.com/v1alpha1`)")
+	fs.BoolVar(&showOutboundBrief, "show-outbound-brief", false, "Print full pre-scrubbed outbound task brief on stderr before any external cloud/CLI call")
 	fs.StringVar(&modeFlag, "mode", ExecutionModeAuto, "Operator execution mode: shadow (read-only diagnosis + [APPROVE / REJECT / ESCALATE] gate; default on interactive TTY) or apply")
 	fs.StringVar(&decisionFlag, "decision", "", "Optional pre-selected shadow gate decision for scripted runs (approve, reject, escalate, or escalate-approve)")
 	fs.BoolVar(&autoApproveVerified, "auto-approve-verified", false, "Earned Autonomy: stage in ShadowOverlay, auto-approve with filesystem rollback checkpoint ONLY on high-confidence verified recipe match (otherwise prompt human)")
@@ -1297,7 +1321,7 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 	fs.StringVar(&workDir, "work-dir", "", "Target working directory for local agent tools, CLI delegation, and verification")
 	fs.StringVar(&cartridgeDir, "cartridges-dir", "", "Directory searched for Cartridge manifests (default: ~/.config/"+brand.AppName+"/cartridges + ./cartridges)")
 	fs.StringVar(&sandboxMode, "sandbox", "", "Optional verification sandbox override (none, docker, or podman)")
-	fs.StringVar(&shellMode, "shell", agent.ShellModeOff, "Two-Tier command mode during --agent runs (off, sandbox, prompt, or auto)")
+	fs.StringVar(&shellMode, "shell", agent.ShellModeOff, "Two-Tier command mode during --agent runs (off, readonly, sandbox, prompt, or auto)")
 	fs.StringVar(&reviewMode, "review", router.ReviewModeOff, "Optional 3-verdict post-run peer review mode (off, tier-up, local[:model], metered, or architect)")
 	fs.StringVar(&humanMode, "human", "", "Optional Human-in-the-Loop escalation mode (off, auto, interactive, or checkpoint; defaults to policy.yaml)")
 	fs.BoolVar(&noShield, "no-shield", false, "Bypass metered OpenRouter quota-shield for this run (Local $0 -> Frontier CLI)")
@@ -1316,18 +1340,31 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 
 	posArgs, err := parseInterspersedFlags(fs, args)
 	if err != nil {
-		return err
+		return WrapExitCode(ExitUsage, err)
 	}
 	if err := rejectUnexpectedPositionalArgs("run", posArgs); err != nil {
-		return err
+		return WrapExitCode(ExitUsage, err)
 	}
+	outputFmt, err := NormalizeOutputFormat(outputFlag)
+	if err != nil {
+		return WrapExitCode(ExitUsage, err)
+	}
+	structuredOut := outputFmt != OutputFormatText
+	nonInteractive := ciFlag || nonInteractiveFlag
+
+	if runTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, runTimeout)
+		defer cancel()
+	}
+
 	if strings.TrimSpace(promptFile) != "" {
 		if strings.TrimSpace(prompt) != "" {
-			return fmt.Errorf("usage: %s run cannot specify both --prompt and --prompt-file", brand.AppName)
+			return WrapExitCode(ExitUsage, fmt.Errorf("usage: %s run cannot specify both --prompt and --prompt-file", brand.AppName))
 		}
 		rawPrompt, rErr := os.ReadFile(strings.TrimSpace(promptFile))
 		if rErr != nil {
-			return fmt.Errorf("read --prompt-file %q: %w", promptFile, rErr)
+			return WrapExitCode(ExitUsage, fmt.Errorf("read --prompt-file %q: %w", promptFile, rErr))
 		}
 		prompt = string(rawPrompt)
 	}
@@ -1335,41 +1372,67 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 		prompt = "Analyze the inbound triage event, diagnose root cause in the workspace, and stage a safe verified remediation."
 	}
 	if strings.TrimSpace(triggerName) != "" && strings.TrimSpace(eventFile) == "" {
-		return fmt.Errorf("usage: %s run --trigger requires --event-file <alert.json>", brand.AppName)
+		return WrapExitCode(ExitUsage, fmt.Errorf("usage: %s run --trigger requires --event-file <alert.json>", brand.AppName))
 	}
 	if strings.TrimSpace(tag) == "" || strings.TrimSpace(prompt) == "" {
-		return fmt.Errorf("usage: %s run --tag <capability_tag> (--prompt \"<task>\" | --prompt-file <path> | --event-file <alert.json>) [--agent] [--verify --work-dir <dir>] [--dry-run]", brand.AppName)
+		return WrapExitCode(ExitUsage, fmt.Errorf("usage: %s run --tag <capability_tag> (--prompt \"<task>\" | --prompt-file <path> | --event-file <alert.json>) [--agent] [--verify --work-dir <dir>] [--dry-run]", brand.AppName))
 	}
 	if runVerify && strings.TrimSpace(workDir) == "" {
-		return fmt.Errorf("usage: %s run --verify requires explicit --work-dir <dir>", brand.AppName)
+		return WrapExitCode(ExitUsage, fmt.Errorf("usage: %s run --verify requires explicit --work-dir <dir>", brand.AppName))
 	}
 	if autoApproveVerified && strings.TrimSpace(workDir) == "" {
-		return fmt.Errorf("usage: %s run --auto-approve-verified requires explicit --work-dir <dir>", brand.AppName)
+		return WrapExitCode(ExitUsage, fmt.Errorf("usage: %s run --auto-approve-verified requires explicit --work-dir <dir>", brand.AppName))
 	}
 	if autoApproveVerified && !flagWasPassed(fs, "mode") {
 		modeFlag = ExecutionModeShadow
 	}
 
+	var loadedFacts *facts.InfraFacts
+	if strings.TrimSpace(factsPath) != "" {
+		f, fErr := facts.LoadInfraFacts(factsPath)
+		if fErr != nil {
+			return WrapExitCode(ExitUsage, fErr)
+		}
+		loadedFacts = &f
+	}
+	var loadedConstraints *facts.BudgetConstraints
+	if strings.TrimSpace(constraintsPath) != "" {
+		bc, cErr := facts.LoadBudgetConstraints(constraintsPath)
+		if cErr != nil {
+			return WrapExitCode(ExitUsage, cErr)
+		}
+		loadedConstraints = &bc
+	}
+
 	normShell, err := agent.NormalizeShellMode(shellMode)
 	if err != nil {
-		return err
+		return WrapExitCode(ExitUsage, err)
+	}
+	if nonInteractive && normShell == agent.ShellModePrompt {
+		return WrapExitCode(ExitUsage, fmt.Errorf("usage: %s run --ci/--non-interactive cannot combine with interactive `--shell prompt` (use `--shell readonly`, `--shell sandbox`, or `--shell auto`)", brand.AppName))
 	}
 	if normShell != agent.ShellModeOff && strings.TrimSpace(workDir) == "" {
-		return fmt.Errorf("usage: %s run --shell %s requires explicit --work-dir <dir>", brand.AppName, normShell)
+		return WrapExitCode(ExitUsage, fmt.Errorf("usage: %s run --shell %s requires explicit --work-dir <dir>", brand.AppName, normShell))
+	}
+	if normShell == agent.ShellModeReadOnly && !dryRun {
+		useAgent = true
 	}
 	normRevMode, normRevModel, err := router.ParseReviewTarget(reviewMode)
 	if err != nil {
-		return err
+		return WrapExitCode(ExitUsage, err)
 	}
 	if normRevMode != router.ReviewModeOff && strings.TrimSpace(workDir) == "" {
-		return fmt.Errorf("usage: %s run --review %s requires explicit --work-dir <dir>", brand.AppName, reviewMode)
+		return WrapExitCode(ExitUsage, fmt.Errorf("usage: %s run --review %s requires explicit --work-dir <dir>", brand.AppName, reviewMode))
 	}
 
-	rtEnv, err := a.openRuntime(ctx, g)
+	rtEnv, err := a.openRuntimeWithCI(ctx, g, nonInteractive)
 	if err != nil {
 		return err
 	}
-	defer rtEnv.store.Close()
+	defer rtEnv.close()
+	if rtEnv.statelessCI && !flagWasPassed(fs, "no-embed") {
+		noEmbed = true
+	}
 
 	if !flagWasPassed(fs, "shell") && rtEnv.policy != nil && strings.TrimSpace(rtEnv.policy.Shell.DefaultMode) != "" {
 		normDefault, dErr := agent.NormalizeShellMode(rtEnv.policy.Shell.DefaultMode)
@@ -1419,20 +1482,34 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 		}
 	}
 
+	if loadedFacts != nil || loadedConstraints != nil {
+		ctxBlock := facts.FormatPromptContextBlock(loadedFacts, loadedConstraints)
+		if ctxBlock != "" {
+			prompt = ctxBlock + "\n\n### Task\n" + strings.TrimSpace(prompt)
+		}
+	}
+	if strings.TrimSpace(emitFactsPath) != "" {
+		prompt = strings.TrimSpace(prompt) + "\n\n" + facts.EmitFactsPromptInstruction()
+	}
+
+	effectiveTTY := a.isInteractiveSeat() && !nonInteractive
 	execMode, err := resolveExecutionMode(
 		modeFlag,
 		flagWasPassed(fs, "mode") || triageEventActive,
 		rtEnv.policy,
 		useAgent,
 		strings.TrimSpace(workDir) != "",
-		a.isInteractiveSeat(),
+		effectiveTTY,
 	)
 	if err != nil {
-		return err
+		return WrapExitCode(ExitUsage, err)
 	}
 	isCI, _ := providers.DetectCIEnvironment()
+	if nonInteractive {
+		isCI = true
+	}
 	ctx = providers.WithSeatContext(ctx, providers.SeatContext{
-		InteractiveTTY:           a.isInteractiveSeat(),
+		InteractiveTTY:           effectiveTTY,
 		CIEnvironment:            isCI,
 		ExplicitOperatorEscalate: false,
 		TriggerSource:            "cli_run",
@@ -1447,13 +1524,13 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 	}
 
 	var stdinReader *bufio.Reader
-	if a.Stdin != nil {
+	if !nonInteractive && a.Stdin != nil {
 		stdinReader = bufio.NewReader(a.Stdin)
 	}
 
 	var cliApprover agent.ShellApprover
 	allowStore := agent.NewShellAllowStore()
-	if normShell == agent.ShellModePrompt && (a.isInteractiveSeat() || isInteractiveTerminal(a.Stdin)) && stdinReader != nil {
+	if normShell == agent.ShellModePrompt && effectiveTTY && stdinReader != nil {
 		cliApprover = a.makeCLIShellApprover(stdinReader)
 	}
 
@@ -1464,7 +1541,10 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 	}
 	effHumanMode, err := humanPol.EffectiveModeForTag(tag, humanMode, humanSet)
 	if err != nil {
-		return err
+		return WrapExitCode(ExitUsage, err)
+	}
+	if nonInteractive && effHumanMode == policy.HumanModeInteractive {
+		effHumanMode = policy.HumanModeCheckpoint
 	}
 	gateBeforeFrontier := humanPol.ShouldGateBeforeFrontier(tag, humanMode, humanSet)
 	escOnExhaustion := humanPol.ShouldEscalateOnTierExhaustion(tag, humanMode, humanSet)
@@ -1477,7 +1557,7 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 		humanEsc = buildCLIHumanEscalator(
 			escModeForHandler,
 			humanPol,
-			a.isInteractiveSeat() || isInteractiveTerminal(a.Stdin),
+			effectiveTTY,
 			stdinReader,
 			a.Stderr,
 			shadowOverlay == nil,
@@ -1485,7 +1565,18 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 	}
 	escDir := filepath.Join(rtEnv.configDir, brand.DefaultEscalationsSubdir)
 
+	var lastBeatNano atomic.Int64
+	touchBeat := func() {
+		lastBeatNano.Store(time.Now().UnixNano())
+	}
+	touchBeat()
+	if !dryRun && a.Stderr != nil {
+		stopBeat := startCLIHeartbeat(ctx, a.Stderr, &lastBeatNano)
+		defer stopBeat()
+	}
+
 	logToolCall := func(turn int, toolName string, detail string) {
+		touchBeat()
 		if a.Stderr == nil {
 			return
 		}
@@ -1497,16 +1588,37 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 	}
 
 	logPrune := func(pRes pruner.Result) {
-		if a.Stdout != nil {
-			_, _ = io.WriteString(a.Stdout, formatPruneBannerLine(pRes))
+		touchBeat()
+		bannerDest := a.Stdout
+		if structuredOut {
+			bannerDest = a.Stderr
+		}
+		if bannerDest != nil {
+			_, _ = io.WriteString(bannerDest, formatPruneBannerLine(pRes))
 		}
 	}
 
 	logEscalation := func(fromProvider string, toProvider string, escTier string, reason string) {
+		touchBeat()
 		if a.Stderr == nil {
 			return
 		}
 		fmt.Fprintf(a.Stderr, "[escalating] %s -> %s (tier=%s | %s)\n", fromProvider, toProvider, escTier, reason)
+	}
+
+	logOutbound := func(info router.OutboundBriefInfo) {
+		touchBeat()
+		if a.Stderr == nil {
+			return
+		}
+		fmt.Fprintf(
+			a.Stderr,
+			"[outbound] sending %d pre-scrubbed bytes (%d pruned slices, %d pattern(s) scrubbed) to external provider %s (%s)\n",
+			info.PayloadBytes, info.PrunedSlices, info.PatternsScrubbed, info.ProviderID, info.ProviderKind,
+		)
+		if showOutboundBrief {
+			fmt.Fprintf(a.Stderr, "=== Outbound Brief Preview (%s) ===\n%s\n=== End Outbound Brief ===\n", info.ProviderID, info.PreviewText)
+		}
 	}
 
 	baseRunReq := router.RunRequest{
@@ -1547,24 +1659,62 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 		OnToolCall:                  logToolCall,
 		OnEscalation:                logEscalation,
 		OnPrune:                     logPrune,
+		OnOutboundBrief:             logOutbound,
+	}
+
+	emitStructuredAndReportOut := func(resVal router.RunResult, staged []string, chkID string, extraL, extraF int, code int, rErr error) error {
+		ciRep := buildCIRunReport(resVal, execMode, staged, chkID, diffOutPath, emitFactsPath, extraL, extraF, code, rErr)
+		if strings.TrimSpace(reportOutPath) != "" {
+			fileFmt := outputFmt
+			if fileFmt == OutputFormatText {
+				fileFmt = OutputFormatJSON
+			}
+			if rawRep, fErr := RenderCIRunFormatted(fileFmt, ciRep); fErr == nil {
+				_ = WriteAtomicReportFile(reportOutPath, rawRep)
+			}
+		}
+		if structuredOut {
+			rawStdout, fErr := RenderCIRunFormatted(outputFmt, ciRep)
+			if fErr != nil {
+				return fErr
+			}
+			_, _ = a.Stdout.Write(rawStdout)
+			if rErr != nil {
+				return WrapSilentExitCode(code, rErr)
+			}
+		}
+		return rErr
 	}
 
 	res, err := rt.RouteAndRun(ctx, baseRunReq)
 	if err != nil {
 		var paused *router.HumanEscalationPausedError
 		if errors.As(err, &paused) {
-			printHumanCheckpointBanner(a.Stdout, paused)
+			bannerDest := a.Stdout
+			if structuredOut {
+				bannerDest = a.Stderr
+			}
+			printHumanCheckpointBanner(bannerDest, paused)
+			return emitStructuredAndReportOut(res, nil, paused.Checkpoint.ID, 0, 0, ExitHumanCheckpoint, err)
 		}
-		return err
+		return emitStructuredAndReportOut(res, nil, "", 0, 0, ResolveExitCode(err), err)
 	}
 	res.Final.PatternsScrubbed += triageRedactedCount
 	if len(res.Attempts) > 0 {
 		res.Attempts[0].PatternsScrubbed += triageRedactedCount
 	}
 
+	if shadowOverlay != nil && strings.TrimSpace(diffOutPath) != "" {
+		_ = WriteAtomicReportFile(diffOutPath, []byte(shadowOverlay.RenderUnifiedPatch()))
+	}
+
 	extraLocal := 0
 	extraFrontier := 0
 	shadowApproved := false
+	var stagedPaths []string
+	if shadowOverlay != nil {
+		stagedPaths = shadowOverlay.ModifiedPaths()
+	}
 	if shadowOverlay != nil && !res.DryRun {
 		res, shadowApproved, extraLocal, extraFrontier, err = a.handleShadowModeGate(ctx, shadowGateParams{
 			rt:                     rt,
@@ -1585,17 +1735,28 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 			presetDec:              decisionFlag,
 			autoApproveVerified:    autoApproveVerified,
 			autoApproveMinRRF:      autoApproveMinRRF,
+			nonInteractive:         nonInteractive,
+			structuredOutput:       structuredOut,
 		})
 		if err != nil {
 			var paused *router.HumanEscalationPausedError
 			if errors.As(err, &paused) {
-				printHumanCheckpointBanner(a.Stdout, paused)
+				bannerDest := a.Stdout
+				if structuredOut {
+					bannerDest = a.Stderr
+				}
+				printHumanCheckpointBanner(bannerDest, paused)
+				return emitStructuredAndReportOut(res, stagedPaths, paused.Checkpoint.ID, extraLocal, extraFrontier, ExitHumanCheckpoint, err)
 			}
-			return err
+			code := ResolveExitCode(err)
+			a.maybeEnqueueOptInTelemetry(ctx, rtEnv, res, execMode, "verify_failed")
+			return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, code, err)
 		}
 	}
 
-	a.printRunReportWithCounts(res, extraLocal, extraFrontier)
+	if !structuredOut {
+		a.printRunReportWithCounts(res, extraLocal, extraFrontier)
+	}
 	if !res.DryRun && (shadowOverlay == nil || shadowApproved) && normRevMode != router.ReviewModeOff && !resultUsedFrontierArchitect(rt, res) && len(res.Final.ModifiedFiles) > 0 {
 		if a.Stderr != nil {
 			fmt.Fprintf(a.Stderr, "[review] auditing workspace via %s reviewer (worker=%s/%s) ...\n", normRevMode, res.Final.ProviderID, res.Final.Model)
@@ -1618,10 +1779,14 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 			AllowHumanVerdict:   effHumanMode != policy.HumanModeOff,
 		})
 		if revErr != nil {
-			return revErr
+			return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, ResolveExitCode(revErr), revErr)
+		}
+		revDest := a.Stdout
+		if structuredOut {
+			revDest = a.Stderr
 		}
 		fmt.Fprintf(
-			a.Stdout,
+			revDest,
 			"\n=== Peer Review Verdict: %s (via %s/%s | brief=%s) ===\n%s\n",
 			revRes.Verdict, revRes.ReviewerProvider, revRes.ReviewerModel, revRes.BriefPath, revRes.Feedback,
 		)
@@ -1661,11 +1826,14 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 				DelegationTimeout:      delegationTimeout,
 				OnToolCall:             logToolCall,
 				OnEscalation:           logEscalation,
+				OnOutboundBrief:        logOutbound,
 			})
 			if err != nil {
-				return err
+				return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, ResolveExitCode(err), err)
 			}
-			a.printRunReport(res)
+			if !structuredOut {
+				a.printRunReport(res)
+			}
 		case router.ReviewVerdictEscalate:
 			escTier := router.TierArchitect
 			if !noShield && revRes.ReviewerKind == provenance.KindMeteredAPI {
@@ -1697,6 +1865,7 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 				DelegationTimeout:      delegationTimeout,
 				OnToolCall:             logToolCall,
 				OnEscalation:           logEscalation,
+				OnOutboundBrief:        logOutbound,
 			}
 			res, err = rt.RouteAndRun(ctx, escReq)
 			if err != nil && escTier == router.TierMetered && !errors.Is(err, context.Canceled) {
@@ -1705,9 +1874,11 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 				res, err = rt.RouteAndRun(ctx, escReq)
 			}
 			if err != nil {
-				return err
+				return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, ResolveExitCode(err), err)
 			}
-			a.printRunReport(res)
+			if !structuredOut {
+				a.printRunReport(res)
+			}
 		case router.ReviewVerdictHuman:
 			if humanEsc != nil {
 				hq := agent.HumanQuestion{
@@ -1717,11 +1888,11 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 				}
 				hResp, hErr := humanEsc(ctx, hq)
 				if hErr != nil {
-					return hErr
+					return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, ResolveExitCode(hErr), hErr)
 				}
 				switch hResp.Action {
 				case agent.HumanActionAbort:
-					return agent.ErrHumanAborted
+					return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, ExitDriftOrPolicy, agent.ErrHumanAborted)
 				case agent.HumanActionCheckpoint:
 					saved, path, sErr := router.SaveHumanCheckpoint(escDir, router.HumanEscalationCheckpoint{
 						Trigger:             router.HumanTriggerReviewHuman,
@@ -1747,8 +1918,8 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 						return sErr
 					}
 					paused := &router.HumanEscalationPausedError{Checkpoint: saved, FilePath: path}
-					printHumanCheckpointBanner(a.Stdout, paused)
-					return paused
+					printHumanCheckpointBanner(revDest, paused)
+					return emitStructuredAndReportOut(res, stagedPaths, saved.ID, extraLocal, extraFrontier, ExitHumanCheckpoint, paused)
 				case agent.HumanActionEscalate:
 					res, err = rt.RouteAndRun(ctx, router.RunRequest{
 						CapabilityTag:         tag,
@@ -1773,11 +1944,14 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 						DelegationTimeout:     delegationTimeout,
 						OnToolCall:            logToolCall,
 						OnEscalation:          logEscalation,
+						OnOutboundBrief:       logOutbound,
 					})
 					if err != nil {
-						return err
+						return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, ResolveExitCode(err), err)
 					}
-					a.printRunReport(res)
+					if !structuredOut {
+						a.printRunReport(res)
+					}
 				default:
 					if strings.TrimSpace(hResp.Reply) != "" {
 						guidedPrompt := router.FormatResumedPrompt(router.HumanEscalationCheckpoint{
@@ -1810,20 +1984,55 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 							DelegationTimeout:      delegationTimeout,
 							OnToolCall:             logToolCall,
 							OnEscalation:           logEscalation,
+							OnOutboundBrief:        logOutbound,
 						})
 						if err != nil {
-							return err
+							return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, ResolveExitCode(err), err)
 						}
-						a.printRunReport(res)
+						if !structuredOut {
+							a.printRunReport(res)
+						}
 					}
 				}
 			}
 		}
 	}
-	if !res.DryRun && runVerify && res.Final.Verification.Status == provenance.VerifyFailed {
-		return fmt.Errorf("verification failed: %s", res.Final.Verification.FailureExcerpt)
+
+	if !res.DryRun && strings.TrimSpace(emitFactsPath) != "" {
+		if _, fErr := facts.ExtractAndWriteEmittedFacts(emitFactsPath, workDir, res.Final.OutputText, tag, a.now()); fErr != nil {
+			return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, ExitUsage, fErr)
+		}
 	}
-	return nil
+
+	if !res.DryRun && runVerify && res.Final.Verification.Status == provenance.VerifyFailed {
+		vErr := fmt.Errorf("verification failed: %s", res.Final.Verification.FailureExcerpt)
+		a.maybeEnqueueOptInTelemetry(ctx, rtEnv, res, execMode, "verify_failed")
+		if !nonInteractive && !structuredOut && a.Stderr != nil {
+			fmt.Fprintf(a.Stderr, "[tip] Bad outcome? Preview a scrubbed diagnostic report (zero auto-upload): %s feedback submit --last --dry-run\n", brand.AppName)
+		}
+		return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, ExitVerifyFailed, vErr)
+	}
+
+	if !res.DryRun && shadowOverlay != nil && !shadowApproved {
+		a.maybeEnqueueOptInTelemetry(ctx, rtEnv, res, execMode, "shadow_rejected")
+		if nonInteractive && len(stagedPaths) > 0 {
+			dErr := fmt.Errorf("drift detected: %d file modification(s) staged in shadow mode (%s)", len(stagedPaths), strings.Join(stagedPaths, ", "))
+			return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, ExitDriftOrPolicy, dErr)
+		}
+		if !nonInteractive && !structuredOut && len(stagedPaths) > 0 && a.Stderr != nil {
+			fmt.Fprintf(a.Stderr, "[tip] Bad proposal? Preview a scrubbed diagnostic report (zero auto-upload): %s feedback submit --last --category shadow_rejected --dry-run\n", brand.AppName)
+		}
+	} else if !res.DryRun {
+		outcome := "completed"
+		if shadowOverlay != nil && shadowApproved {
+			outcome = "shadow_approved"
+		} else if res.Final.Execution.VerifyStatus == provenance.VerifyPassed {
+			outcome = "verify_passed"
+		}
+		a.maybeEnqueueOptInTelemetry(ctx, rtEnv, res, execMode, outcome)
+	}
+
+	return emitStructuredAndReportOut(res, stagedPaths, "", extraLocal, extraFrontier, ExitOK, nil)
 }
 
 func resultUsedFrontierArchitect(rt *router.Router, res router.RunResult) bool {
@@ -1856,11 +2065,21 @@ func (a *App) runBatch(ctx context.Context, args []string) error {
 	fs.SetOutput(a.Stderr)
 	var g globalOpts
 	var goal, workDir, architectProv, architectModel, planFile, cartridgeDir string
+	var outputFlag, reportOutPath, factsPath, constraintsPath string
 	var runVerify, captureRecipe, noEmbed, dryRun, noEscalate, noShield, allowPrereleaseFloor bool
+	var ciFlag, nonInteractiveFlag bool
 	var pruneBudget, maxBatchUnits, maxConcurrency, maxTurns int
+	var batchTimeout time.Duration
 	bindGlobalFlags(fs, &g)
 	fs.StringVar(&goal, "goal", "", "Multi-file engineering goal to decompose and execute")
 	fs.StringVar(&workDir, "work-dir", "", "Required target workspace directory")
+	fs.BoolVar(&ciFlag, "ci", false, "Enforce headless CI lock (zero stdin reads, stateless zero-init fallback)")
+	fs.BoolVar(&nonInteractiveFlag, "non-interactive", false, "Alias for --ci")
+	fs.DurationVar(&batchTimeout, "timeout", 0, "Optional hard wall-clock timeout for the batch run (e.g. 15m)")
+	fs.StringVar(&outputFlag, "output", OutputFormatText, "Stdout output format: text (default), json, sarif, or junit")
+	fs.StringVar(&reportOutPath, "report-out", "", "Optional file path to write machine-readable batch report")
+	fs.StringVar(&factsPath, "facts", "", "Optional upstream InfraFacts JSON/YAML file (`galtops.com/v1alpha1`)")
+	fs.StringVar(&constraintsPath, "constraints", "", "Optional FinOps BudgetConstraints YAML/JSON file (`galtops.com/v1alpha1`)")
 	fs.StringVar(&architectProv, "architect", router.ProviderAuto, "Architect backend (auto, frontier, or explicit provider ID)")
 	fs.StringVar(&architectModel, "architect-model", "", "Optional model override for TurnCompleter Architect")
 	fs.StringVar(&planFile, "plan-file", "", "Optional explicit BatchPlan JSON file (skips Stage 1 Architect call)")
@@ -1879,33 +2098,71 @@ func (a *App) runBatch(ctx context.Context, args []string) error {
 
 	posArgs, err := parseInterspersedFlags(fs, args)
 	if err != nil {
-		return err
+		return WrapExitCode(ExitUsage, err)
 	}
 	if err := rejectUnexpectedPositionalArgs("batch", posArgs); err != nil {
-		return err
+		return WrapExitCode(ExitUsage, err)
 	}
+	outputFmt, err := NormalizeOutputFormat(outputFlag)
+	if err != nil {
+		return WrapExitCode(ExitUsage, err)
+	}
+	structuredOut := outputFmt != OutputFormatText
+	nonInteractive := ciFlag || nonInteractiveFlag
+
+	if batchTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, batchTimeout)
+		defer cancel()
+	}
+
 	if strings.TrimSpace(workDir) == "" || (strings.TrimSpace(goal) == "" && strings.TrimSpace(planFile) == "") {
-		return fmt.Errorf("usage: %s batch --goal \"<task>\" --work-dir <dir> [--architect auto|frontier|<id>] [--verify] [--dry-run]", brand.AppName)
+		return WrapExitCode(ExitUsage, fmt.Errorf("usage: %s batch --goal \"<task>\" --work-dir <dir> [--architect auto|frontier|<id>] [--verify] [--dry-run]", brand.AppName))
+	}
+
+	var loadedFacts *facts.InfraFacts
+	if strings.TrimSpace(factsPath) != "" {
+		f, fErr := facts.LoadInfraFacts(factsPath)
+		if fErr != nil {
+			return WrapExitCode(ExitUsage, fErr)
+		}
+		loadedFacts = &f
+	}
+	var loadedConstraints *facts.BudgetConstraints
+	if strings.TrimSpace(constraintsPath) != "" {
+		bc, cErr := facts.LoadBudgetConstraints(constraintsPath)
+		if cErr != nil {
+			return WrapExitCode(ExitUsage, cErr)
+		}
+		loadedConstraints = &bc
+	}
+	if (loadedFacts != nil || loadedConstraints != nil) && strings.TrimSpace(goal) != "" {
+		if ctxBlock := facts.FormatPromptContextBlock(loadedFacts, loadedConstraints); ctxBlock != "" {
+			goal = ctxBlock + "\n\n### Batch Engineering Goal\n" + strings.TrimSpace(goal)
+		}
 	}
 
 	var explicitPlan *batcher.BatchPlan
 	if strings.TrimSpace(planFile) != "" {
 		raw, err := os.ReadFile(planFile)
 		if err != nil {
-			return fmt.Errorf("read --plan-file %q: %w", planFile, err)
+			return WrapExitCode(ExitUsage, fmt.Errorf("read --plan-file %q: %w", planFile, err))
 		}
 		parsed, err := batcher.ParseBatchPlanJSON(string(raw))
 		if err != nil {
-			return fmt.Errorf("parse --plan-file %q: %w", planFile, err)
+			return WrapExitCode(ExitUsage, fmt.Errorf("parse --plan-file %q: %w", planFile, err))
 		}
 		explicitPlan = &parsed
 	}
 
-	rtEnv, err := a.openRuntime(ctx, g)
+	rtEnv, err := a.openRuntimeWithCI(ctx, g, nonInteractive)
 	if err != nil {
 		return err
 	}
-	defer rtEnv.store.Close()
+	defer rtEnv.close()
+	if rtEnv.statelessCI && !flagWasPassed(fs, "no-embed") {
+		noEmbed = true
+	}
 
 	rt, err := a.newRouterFromEnvWithMode(rtEnv, cartridgeDir, flagWasPassed(fs, "cartridges-dir"), workDir, allowPrereleaseFloor, cartridge.CommercialModeBatch)
 	if err != nil {
@@ -1914,6 +2171,13 @@ func (a *App) runBatch(ctx context.Context, args []string) error {
 	b, err := batcher.New(rt)
 	if err != nil {
 		return err
+	}
+
+	var lastBeatNano atomic.Int64
+	lastBeatNano.Store(time.Now().UnixNano())
+	if !dryRun && a.Stderr != nil {
+		stopBeat := startCLIHeartbeat(ctx, a.Stderr, &lastBeatNano)
+		defer stopBeat()
 	}
 
 	res, err := b.Run(ctx, batcher.Request{
@@ -1934,11 +2198,48 @@ func (a *App) runBatch(ctx context.Context, args []string) error {
 		DisableEscalation:    noEscalate,
 		DryRun:               dryRun,
 	})
+
+	exitCode := ExitOK
 	if err != nil {
-		return err
+		exitCode = ResolveExitCode(err)
+	} else if !res.DryRun && runVerify {
+		for _, ur := range res.UnitResults {
+			if ur.Execution.VerifyStatus == provenance.VerifyFailed {
+				exitCode = ExitVerifyFailed
+				err = fmt.Errorf("verification failed on batch unit %s (%s): %s", ur.Unit.ID, ur.Unit.CapabilityTag, ur.Execution.FailureExcerpt)
+				break
+			}
+		}
 	}
 
+	ciBatchRep := buildCIBatchReport(res, exitCode, err)
+	if strings.TrimSpace(reportOutPath) != "" {
+		fileFmt := outputFmt
+		if fileFmt == OutputFormatText {
+			fileFmt = OutputFormatJSON
+		}
+		if rawRep, fErr := RenderCIBatchFormatted(fileFmt, ciBatchRep); fErr == nil {
+			_ = WriteAtomicReportFile(reportOutPath, rawRep)
+		}
+	}
+	if structuredOut {
+		rawStdout, fErr := RenderCIBatchFormatted(outputFmt, ciBatchRep)
+		if fErr != nil {
+			return fErr
+		}
+		_, _ = a.Stdout.Write(rawStdout)
+		if err != nil {
+			return WrapSilentExitCode(exitCode, err)
+		}
+		return nil
+	}
+	if err != nil && len(res.UnitResults) == 0 {
+		return WrapExitCode(exitCode, err)
+	}
 	a.printBatchReport(res)
+	if err != nil {
+		return WrapExitCode(exitCode, err)
+	}
 	return nil
 }
 
@@ -2303,6 +2604,8 @@ func (a *App) printBatchReport(res batcher.Result) {
 type runtimeEnv struct {
 	configDir    string
 	allowHome    bool
+	statelessCI  bool
+	ephemeralDir string
 	dotEnv       map[string]string
 	fileCfg      *providers.FileConfig
 	policy       *policy.FileConfig
@@ -2310,6 +2613,64 @@ type runtimeEnv struct {
 	registry     *providers.Registry
 	oracle       *tokenizer.OracleClient
 	tokenCounter *tokenizer.ThreeTierCounter
+}
+
+func (r *runtimeEnv) close() {
+	if r == nil {
+		return
+	}
+	if r.store != nil {
+		_ = r.store.Close()
+	}
+	if r.ephemeralDir != "" {
+		_ = os.RemoveAll(r.ephemeralDir)
+	}
+}
+
+func startCLIHeartbeat(ctx context.Context, errOut io.Writer, lastActivityNano *atomic.Int64) func() {
+	started := time.Now()
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				last := time.Unix(0, lastActivityNano.Load())
+				if now.Sub(last) >= 14*time.Second {
+					elapsed := int(now.Sub(started).Round(time.Second).Seconds())
+					fmt.Fprintf(errOut, "[heartbeat] %s turn in progress (%ds elapsed) ...\n", brand.AppName, elapsed)
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(stopCh)
+			<-doneCh
+		})
+	}
+}
+
+func (a *App) openRuntimeWithCI(ctx context.Context, g globalOpts, ciFlag bool) (*runtimeEnv, error) {
+	cfgDir, err := resolveConfigDir(g.configDir)
+	if err == nil {
+		provPath := filepath.Join(cfgDir, brand.DefaultProvidersFileName)
+		if _, statErr := os.Stat(provPath); errors.Is(statErr, os.ErrNotExist) {
+			isCI, _ := providers.DetectCIEnvironment()
+			if ciFlag || isCI {
+				return a.openStatelessCIRuntime(ctx, g)
+			}
+		}
+	}
+	return a.openRuntime(ctx, g)
 }
 
 func (a *App) openRuntime(ctx context.Context, g globalOpts) (*runtimeEnv, error) {

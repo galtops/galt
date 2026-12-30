@@ -179,6 +179,8 @@ type shadowGateParams struct {
 	presetDec              string
 	autoApproveVerified    bool
 	autoApproveMinRRF      float64
+	nonInteractive         bool
+	structuredOutput       bool
 }
 
 func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (router.RunResult, bool, int, int, error) {
@@ -187,19 +189,32 @@ func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (rou
 	extraLocal := 0
 	extraFrontier := 0
 
+	bannerOut := a.Stdout
+	if p.structuredOutput {
+		bannerOut = a.Stderr
+	}
+	if bannerOut == nil {
+		bannerOut = io.Discard
+	}
+
 	reader := p.stdinReader
-	if reader == nil && a.Stdin != nil {
+	if !p.nonInteractive && reader == nil && a.Stdin != nil {
 		reader = bufio.NewReader(a.Stdin)
 	}
 
 	readDecision := func(promptLabel string, preset string) (string, string) {
-		fmt.Fprint(a.Stdout, promptLabel)
 		if strings.TrimSpace(preset) != "" {
-			fmt.Fprintln(a.Stdout, strings.ToUpper(strings.TrimSpace(preset)))
+			fmt.Fprint(bannerOut, promptLabel)
+			fmt.Fprintln(bannerOut, strings.ToUpper(strings.TrimSpace(preset)))
 			return ParseShadowDecision(preset)
 		}
+		if p.nonInteractive {
+			fmt.Fprintf(bannerOut, "%sREJECT (--ci non-interactive lock)\n", promptLabel)
+			return ShadowDecisionReject, ""
+		}
+		fmt.Fprint(bannerOut, promptLabel)
 		if reader == nil {
-			fmt.Fprintln(a.Stdout, "REJECT (no stdin)")
+			fmt.Fprintln(bannerOut, "REJECT (no stdin)")
 			return ShadowDecisionReject, ""
 		}
 		line, rErr := reader.ReadString('\n')
@@ -207,7 +222,7 @@ func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (rou
 			return ShadowDecisionReject, ""
 		}
 		if errors.Is(rErr, io.EOF) && strings.TrimSpace(line) == "" {
-			fmt.Fprintln(a.Stdout, "REJECT (EOF)")
+			fmt.Fprintln(bannerOut, "REJECT (EOF)")
 			return ShadowDecisionReject, ""
 		}
 		return ParseShadowDecision(line)
@@ -215,19 +230,19 @@ func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (rou
 
 	cleanDiag, _ := pruner.SanitizeContextText(strings.TrimSpace(res.Final.OutputText))
 	fmt.Fprintf(
-		a.Stdout,
+		bannerOut,
 		"\n=== Shadow Mode Diagnosis (via %s/%s — 0 files modified on disk) ===\n",
 		res.Final.ProviderID, res.Final.Model,
 	)
 	if cleanDiag != "" {
-		fmt.Fprintln(a.Stdout, cleanDiag)
+		fmt.Fprintln(bannerOut, cleanDiag)
 	} else {
-		fmt.Fprintln(a.Stdout, "(local diagnosis completed; see proposed diff below)")
+		fmt.Fprintln(bannerOut, "(local diagnosis completed; see proposed diff below)")
 	}
 
 	stagedCount := len(overlay.Changes())
 	cleanDiff, _ := pruner.SanitizeContextText(overlay.RenderDiffPreview(80))
-	fmt.Fprintf(a.Stdout, "\n=== Proposed Fix (%d file(s) staged in shadow memory) ===\n%s\n\n", stagedCount, cleanDiff)
+	fmt.Fprintf(bannerOut, "\n=== Proposed Fix (%d file(s) staged in shadow memory) ===\n%s\n\n", stagedCount, cleanDiff)
 
 	autoApproved := false
 	var matchedHit store.ScoredRecipe
@@ -239,17 +254,21 @@ func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (rou
 			matchedHit = hit
 			dec = ShadowDecisionApprove
 		} else {
-			fmt.Fprintf(a.Stdout, "[earned-autonomy] Falling back to human approval gate (%s).\n", why)
-			if p.saveHeadlessCheckpoint && stagedCount > 0 && !a.isInteractiveSeat() {
+			fmt.Fprintf(bannerOut, "[earned-autonomy] Falling back to human approval gate (%s).\n", why)
+			if p.saveHeadlessCheckpoint && stagedCount > 0 && (!a.isInteractiveSeat() || p.nonInteractive) {
 				return a.saveShadowApprovalCheckpoint(p, res, overlay, cleanDiag)
 			}
 			dec, feedback = readDecision("Decision [APPROVE / REJECT / ESCALATE]: ", "")
 		}
 	} else {
-		if p.saveHeadlessCheckpoint && stagedCount > 0 && strings.TrimSpace(p.presetDec) == "" && !a.isInteractiveSeat() {
+		if p.saveHeadlessCheckpoint && stagedCount > 0 && strings.TrimSpace(p.presetDec) == "" && (!a.isInteractiveSeat() || p.nonInteractive) {
 			return a.saveShadowApprovalCheckpoint(p, res, overlay, cleanDiag)
 		}
-		dec, feedback = readDecision("Decision [APPROVE / REJECT / ESCALATE]: ", p.presetDec)
+		if p.nonInteractive && stagedCount == 0 && strings.TrimSpace(p.presetDec) == "" {
+			dec = ShadowDecisionApprove
+		} else {
+			dec, feedback = readDecision("Decision [APPROVE / REJECT / ESCALATE]: ", p.presetDec)
+		}
 	}
 
 	switch dec {
@@ -266,19 +285,19 @@ func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (rou
 			res.Final.ModifiedFiles = applied
 			if autoApproved {
 				fmt.Fprintf(
-					a.Stdout,
+					bannerOut,
 					"[earned-autonomy] Auto-approved via verified recipe %q (tag=%s rrf=%.5f) — applied %d file(s): %s (filesystem-only rollback: %s undo --id %s)\n",
 					matchedHit.Recipe.Title, matchedHit.Recipe.CapabilityTag, matchedHit.RRFScore,
 					len(applied), strings.Join(applied, ", "), brand.AppName, cp.ID,
 				)
 			} else if cp.ID != "" {
-				fmt.Fprintf(a.Stdout, "[shadow] Approved — applied %d file(s): %s (filesystem-only rollback: %s undo --id %s)\n",
+				fmt.Fprintf(bannerOut, "[shadow] Approved — applied %d file(s): %s (filesystem-only rollback: %s undo --id %s)\n",
 					len(applied), strings.Join(applied, ", "), brand.AppName, cp.ID)
 			} else {
-				fmt.Fprintf(a.Stdout, "[shadow] Approved — applied %d file(s): %s\n", len(applied), strings.Join(applied, ", "))
+				fmt.Fprintf(bannerOut, "[shadow] Approved — applied %d file(s): %s\n", len(applied), strings.Join(applied, ", "))
 			}
 		} else {
-			fmt.Fprintln(a.Stdout, "[shadow] Approved (0 file edits staged).")
+			fmt.Fprintln(bannerOut, "[shadow] Approved (0 file edits staged).")
 		}
 		// Shadow Mode (--verify) and Earned Autonomy (--auto-approve-verified) both enforce
 		// deterministic local Cartridge verification immediately upon flushing files—auto-reverting
@@ -295,7 +314,7 @@ func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (rou
 			}
 			if _, restored, uErr := agent.UndoCheckpoint(p.checkpointDir, p.workDir, appliedCheckpointID, true, a.now()); uErr == nil {
 				fmt.Fprintf(
-					a.Stdout,
+					bannerOut,
 					"%s Local verification failed — automatically reverted filesystem checkpoint %s (%d file(s) restored).\n",
 					prefix, appliedCheckpointID, len(restored),
 				)
@@ -323,11 +342,11 @@ func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (rou
 
 	case ShadowDecisionReject:
 		res.Final.ModifiedFiles = nil
-		fmt.Fprintln(a.Stdout, "[shadow] Rejected — discarded staged proposal (0 workspace files modified).")
+		fmt.Fprintln(bannerOut, "[shadow] Rejected — discarded staged proposal (0 workspace files modified).")
 		return res, false, extraLocal, extraFrontier, nil
 
 	case ShadowDecisionEscalate:
-		fmt.Fprintln(a.Stdout, "[shadow] Escalating task to Frontier tier (local workspace still untouched) ...")
+		fmt.Fprintln(bannerOut, "[shadow] Escalating task to Frontier tier (local workspace still untouched) ...")
 		escOverlay := agent.NewShadowOverlay()
 		escPrompt := p.baseReq.Prompt
 		if stagedCount > 0 || cleanDiag != "" {
@@ -382,7 +401,7 @@ func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (rou
 		escDiag, _ := pruner.SanitizeContextText(strings.TrimSpace(escRes.Final.OutputText))
 		escDiff, _ := pruner.SanitizeContextText(escOverlay.RenderDiffPreview(80))
 		fmt.Fprintf(
-			a.Stdout,
+			bannerOut,
 			"\n=== Escalated Frontier Proposal (via %s/%s — 0 files modified on disk) ===\n%s\n\n=== Proposed Frontier Diff (%d file(s) staged) ===\n%s\n\n",
 			escRes.Final.ProviderID, escRes.Final.Model, firstText(escDiag, "(frontier proposal ready)"),
 			len(escOverlay.Changes()), escDiff,
@@ -405,10 +424,10 @@ func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (rou
 				escCheckpointID = cp.ID
 				escRes.Final.ModifiedFiles = applied
 				if cp.ID != "" {
-					fmt.Fprintf(a.Stdout, "[shadow] Approved escalated fix — applied %d file(s): %s (filesystem-only rollback: %s undo --id %s)\n",
+					fmt.Fprintf(bannerOut, "[shadow] Approved escalated fix — applied %d file(s): %s (filesystem-only rollback: %s undo --id %s)\n",
 						len(applied), strings.Join(applied, ", "), brand.AppName, cp.ID)
 				} else {
-					fmt.Fprintf(a.Stdout, "[shadow] Approved escalated fix — applied %d file(s): %s\n", len(applied), strings.Join(applied, ", "))
+					fmt.Fprintf(bannerOut, "[shadow] Approved escalated fix — applied %d file(s): %s\n", len(applied), strings.Join(applied, ", "))
 				}
 			}
 			finalized, fErr := p.rt.FinalizeDeferredAttempt(
@@ -417,7 +436,7 @@ func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (rou
 			)
 			if p.runVerify && escCheckpointID != "" && (fErr != nil || finalized.Verification.Status == provenance.VerifyFailed) {
 				if _, restored, uErr := agent.UndoCheckpoint(p.checkpointDir, p.workDir, escCheckpointID, true, a.now()); uErr == nil {
-					fmt.Fprintf(a.Stdout, "[shadow] Local verification failed — automatically reverted filesystem checkpoint %s (%d file(s) restored).\n", escCheckpointID, len(restored))
+					fmt.Fprintf(bannerOut, "[shadow] Local verification failed — automatically reverted filesystem checkpoint %s (%d file(s) restored).\n", escCheckpointID, len(restored))
 				}
 			}
 			if fErr != nil {
@@ -430,7 +449,7 @@ func (a *App) handleShadowModeGate(ctx context.Context, p shadowGateParams) (rou
 			return escRes, true, extraLocal, extraFrontier, nil
 		}
 		escRes.Final.ModifiedFiles = nil
-		fmt.Fprintln(a.Stdout, "[shadow] Rejected escalated proposal — 0 workspace files modified.")
+		fmt.Fprintln(bannerOut, "[shadow] Rejected escalated proposal — 0 workspace files modified.")
 		return escRes, false, extraLocal, extraFrontier, nil
 	}
 

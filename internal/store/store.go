@@ -48,9 +48,12 @@ var phase3EvalCriticMigrationSQL string
 //go:embed migrations/004_commercial_cartridge.sql
 var phase4CommercialMigrationSQL string
 
+//go:embed migrations/005_telemetry_outbox.sql
+var phase5TelemetryOutboxMigrationSQL string
+
 const (
 	// CurrentSchemaVersion is the Track-4 SQLite schema integer supported by this binary.
-	CurrentSchemaVersion = 4
+	CurrentSchemaVersion = 5
 	currentSchemaVersion = CurrentSchemaVersion
 
 	// SQLiteEngineVersion and SQLiteVecVersion describe the embedded zero-CGO WASM SQLite runtime.
@@ -238,6 +241,9 @@ func (s *SQLite) migrateAndValidateMeta(ctx context.Context, cfg Config) error {
 		if err := applyCommercialV4MigrationTx(ctx, tx); err != nil {
 			return fmt.Errorf("apply 004_commercial_cartridge.sql: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, phase5TelemetryOutboxMigrationSQL); err != nil {
+			return fmt.Errorf("apply 005_telemetry_outbox.sql: %w", err)
+		}
 
 		nowStr := formatUTC(time.Now())
 		if _, err := tx.ExecContext(ctx,
@@ -254,7 +260,7 @@ func (s *SQLite) migrateAndValidateMeta(ctx context.Context, cfg Config) error {
 		s.embedModel = embedModel
 		s.embedDim = embedDim
 
-	case 1, 2, 3, currentSchemaVersion:
+	case 1, 2, 3, 4, currentSchemaVersion:
 		var dbSchemaVer int
 		var dbModel string
 		var dbDim int
@@ -286,6 +292,11 @@ func (s *SQLite) migrateAndValidateMeta(ctx context.Context, cfg Config) error {
 		if userVer < 4 {
 			if err := applyCommercialV4MigrationTx(ctx, tx); err != nil {
 				return fmt.Errorf("upgrade v3->v4 (004_commercial_cartridge.sql): %w", err)
+			}
+		}
+		if userVer < 5 {
+			if _, err := tx.ExecContext(ctx, phase5TelemetryOutboxMigrationSQL); err != nil {
+				return fmt.Errorf("upgrade v4->v5 (005_telemetry_outbox.sql): %w", err)
 			}
 		}
 		if userVer < currentSchemaVersion {

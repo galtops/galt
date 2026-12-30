@@ -51,6 +51,7 @@ type FileConfig struct {
 	Shell                ShellConfig           `yaml:"shell,omitempty"`
 	HumanEscalation      HumanEscalationConfig `yaml:"human_escalation,omitempty"`
 	Triggers             TriggersPolicyConfig  `yaml:"triggers,omitempty"`
+	Telemetry            TelemetryPolicyConfig `yaml:"telemetry,omitempty"`
 	Compaction           CompactionConfig      `yaml:"compaction,omitempty"`
 	Provenance           provenance.Policy     `yaml:"provenance,omitempty"`
 }
@@ -189,6 +190,96 @@ func (s ShellConfig) EffectiveProtectedInfraTargets() []string {
 		return append([]string(nil), defaultProtectedInfraTargets...)
 	}
 	return append([]string(nil), s.ProtectedInfraTargets...)
+}
+
+// Opt-in telemetry tiers (strictly "off" by default).
+const (
+	TelemetryModeOff               = "off"
+	TelemetryModeAnonymizedMetrics = "anonymized-metrics"
+	TelemetryModePilotDiagnostics  = "pilot-diagnostics"
+
+	DefaultTelemetryRetentionDays   = 14
+	MaxTelemetryRetentionDays       = 90
+	DefaultTelemetryMaxOutboxEvents = 500
+	MaxTelemetryMaxOutboxEvents     = 5000
+)
+
+// TelemetryPolicyConfig configures opt-in anonymized metrics or pilot diagnostics.
+// Defaults strictly to "off" (zero local queueing, zero network egress) and honors
+// DO_NOT_TRACK=1 and GALT_TELEMETRY_DISABLED=1.
+type TelemetryPolicyConfig struct {
+	Mode            string `yaml:"mode,omitempty"`
+	PilotOrgTag     string `yaml:"pilot_org_tag,omitempty"`
+	Endpoint        string `yaml:"endpoint,omitempty"`
+	RetentionDays   int    `yaml:"retention_days,omitempty"`
+	MaxOutboxEvents int    `yaml:"max_outbox_events,omitempty"`
+}
+
+// NormalizeTelemetryMode validates and canonicalizes a telemetry mode value.
+func NormalizeTelemetryMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", TelemetryModeOff, "false", "none", "disabled", "0":
+		return TelemetryModeOff, nil
+	case TelemetryModeAnonymizedMetrics, "anonymized", "metrics", "anon":
+		return TelemetryModeAnonymizedMetrics, nil
+	case TelemetryModePilotDiagnostics, "pilot", "diagnostics":
+		return TelemetryModePilotDiagnostics, nil
+	default:
+		return "", fmt.Errorf("unsupported telemetry.mode %q (expected off, anonymized-metrics, or pilot-diagnostics)", raw)
+	}
+}
+
+// IsTelemetryEnvDisabled reports whether DO_NOT_TRACK or GALT_TELEMETRY_DISABLED
+// forces all telemetry off, returning the active environment variable name when disabled.
+func IsTelemetryEnvDisabled() (bool, string) {
+	for _, key := range []string{brand.TelemetryDisabledEnvVar, brand.DoNotTrackEnvVar} {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+		case "1", "true", "yes", "on":
+			return true, key
+		}
+	}
+	return false, ""
+}
+
+// EffectiveTelemetryMode returns the active telemetry tier ("off" by default,
+// and forced to "off" whenever DO_NOT_TRACK=1 or GALT_TELEMETRY_DISABLED=1 is set).
+func (c *FileConfig) EffectiveTelemetryMode() string {
+	if disabled, _ := IsTelemetryEnvDisabled(); disabled {
+		return TelemetryModeOff
+	}
+	if c == nil {
+		return TelemetryModeOff
+	}
+	mode, err := NormalizeTelemetryMode(c.Telemetry.Mode)
+	if err != nil || mode == "" {
+		return TelemetryModeOff
+	}
+	return mode
+}
+
+// EffectiveRetentionDays returns the local telemetry_outbox TTL in days (default 14, clamped [1..90]).
+func (t TelemetryPolicyConfig) EffectiveRetentionDays() int {
+	if t.RetentionDays <= 0 {
+		return DefaultTelemetryRetentionDays
+	}
+	if t.RetentionDays > MaxTelemetryRetentionDays {
+		return MaxTelemetryRetentionDays
+	}
+	return t.RetentionDays
+}
+
+// EffectiveMaxOutboxEvents returns the local telemetry_outbox ring-buffer cap (default 500, clamped [10..5000]).
+func (t TelemetryPolicyConfig) EffectiveMaxOutboxEvents() int {
+	if t.MaxOutboxEvents <= 0 {
+		return DefaultTelemetryMaxOutboxEvents
+	}
+	if t.MaxOutboxEvents < 10 {
+		return 10
+	}
+	if t.MaxOutboxEvents > MaxTelemetryMaxOutboxEvents {
+		return MaxTelemetryMaxOutboxEvents
+	}
+	return t.MaxOutboxEvents
 }
 
 // Human-in-the-Loop (Tier 4) escalation modes and headless behaviors.
@@ -502,9 +593,9 @@ func (c *FileConfig) Validate() error {
 	}
 	if dm := strings.ToLower(strings.TrimSpace(c.Shell.DefaultMode)); dm != "" {
 		switch dm {
-		case "off", "none", "false", "disabled", "sandbox", "container", "docker", "podman", "prompt", "host", "ask", "confirm", "auto", "autonomous", "guardrailed":
+		case "off", "none", "false", "disabled", "readonly", "read-only", "inspect", "sandbox", "container", "docker", "podman", "prompt", "host", "ask", "confirm", "auto", "autonomous", "guardrailed":
 		default:
-			return fmt.Errorf("policy config: unsupported shell.default_mode %q (expected off, sandbox, prompt, or auto)", c.Shell.DefaultMode)
+			return fmt.Errorf("policy config: unsupported shell.default_mode %q (expected off, readonly, sandbox, prompt, or auto)", c.Shell.DefaultMode)
 		}
 	}
 	if _, err := CompileTokenPatterns(c.Shell.ProtectedVMPatterns); err != nil {
@@ -547,6 +638,15 @@ func (c *FileConfig) Validate() error {
 		if trimmed == "" || slash <= 0 || slash == len(trimmed)-1 || strings.IndexByte(trimmed[slash+1:], '/') >= 0 || strings.ContainsAny(trimmed, " \t\r\n") {
 			return fmt.Errorf("policy config: triggers.allowed_auto_triggers[%d] (%q) must match \"<capability_tag>/<trigger_name>\"", i, entry)
 		}
+	}
+	if _, err := NormalizeTelemetryMode(c.Telemetry.Mode); err != nil {
+		return fmt.Errorf("policy config: %w", err)
+	}
+	if c.Telemetry.RetentionDays < 0 || c.Telemetry.RetentionDays > MaxTelemetryRetentionDays {
+		return fmt.Errorf("policy config: telemetry.retention_days (%d) must be between 0 (default %d) and %d", c.Telemetry.RetentionDays, DefaultTelemetryRetentionDays, MaxTelemetryRetentionDays)
+	}
+	if c.Telemetry.MaxOutboxEvents < 0 || c.Telemetry.MaxOutboxEvents > MaxTelemetryMaxOutboxEvents {
+		return fmt.Errorf("policy config: telemetry.max_outbox_events (%d) must be between 0 (default %d) and %d", c.Telemetry.MaxOutboxEvents, DefaultTelemetryMaxOutboxEvents, MaxTelemetryMaxOutboxEvents)
 	}
 
 	if c.Compaction.DefaultBudgetTokens < 0 {
@@ -885,6 +985,16 @@ human_escalation:
 triggers:
   allow_auto_verified: false
   allowed_auto_triggers: []
+
+# Consent-First Telemetry (strictly "off" by default; zero background phone-home).
+# Honors DO_NOT_TRACK=1 and GALT_TELEMETRY_DISABLED=1 at all times.
+# Modes: "off" (default), "anonymized-metrics" (zero prompts/code/paths/IPs), or "pilot-diagnostics".
+# Queued events auto-expire after retention_days (default 14) and can be audited with 'galt telemetry preview'.
+telemetry:
+  mode: "off"
+  pilot_org_tag: ""
+  retention_days: 14
+  max_outbox_events: 500
 
 # Automatic multi-turn context compaction sizing.
 compaction:

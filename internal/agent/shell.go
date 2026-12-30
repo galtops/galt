@@ -31,6 +31,12 @@ const (
 	// `run_verification` checks and forbids arbitrary command execution.
 	ShellModeOff = "off"
 
+	// ShellModeReadOnly executes strictly non-mutating live infrastructure/network
+	// inspection commands (`kubectl get/describe/diff/logs`, `aws describe-*/list-*`,
+	// `tofu plan/validate`, `docker ps/inspect`, `ss`, `ip addr/route`, `df`, `free`)
+	// while hard-blocking mutating verbs, redirections, and raw secret-value dumps.
+	ShellModeReadOnly = "readonly"
+
 	// ShellModeSandbox executes `run_command` strictly inside an ephemeral
 	// air-gapped `--network=none --cap-drop=ALL` Docker/Podman container with
 	// only WorkDir bind-mounted (host VMs, Docker socket, and ~/.ssh invisible).
@@ -55,7 +61,7 @@ const (
 
 var (
 	// ErrShellModeUnsupported is returned when an unknown shell mode is configured.
-	ErrShellModeUnsupported = errors.New("agent: unsupported shell mode (expected off, sandbox, prompt, or auto)")
+	ErrShellModeUnsupported = errors.New("agent: unsupported shell mode (expected off, readonly, sandbox, prompt, or auto)")
 
 	// ErrShellBlockedByGuardrail is returned when a command violates non-overridable
 	// workstation safety rules (e.g. docker system prune, protected_vm_patterns, prod k8s, disk tools).
@@ -65,11 +71,13 @@ var (
 	ErrShellApprovalDenied = errors.New("shell approval: command execution denied")
 )
 
-// NormalizeShellMode validates and canonicalizes raw into "off", "sandbox", "prompt", or "auto".
+// NormalizeShellMode validates and canonicalizes raw into "off", "readonly", "sandbox", "prompt", or "auto".
 func NormalizeShellMode(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", ShellModeOff, "false", "none", "disabled":
 		return ShellModeOff, nil
+	case ShellModeReadOnly, "read-only", "inspect", "ro":
+		return ShellModeReadOnly, nil
 	case ShellModeSandbox, "container", "docker", "podman":
 		return ShellModeSandbox, nil
 	case ShellModePrompt, "ask", "confirm", "interactive":
@@ -323,8 +331,11 @@ func runVerificationToolDef() providers.ToolDef {
 
 func runCommandToolDef(mode string) providers.ToolDef {
 	desc := "Execute a workspace command inside work_dir on the operator's local developer workstation (control host), gated by workstation safety guardrails and user approval. IMPORTANT: localhost is the control workstation, NOT a target server or cluster node — NEVER query or modify host OS packages (dnf/apt/pacman), systemctl, or kubeadm on localhost; run target-node commands inside project Vagrant VMs (e.g. [\"vagrant\",\"up\",\"--provider=libvirt\"], [\"vagrant\",\"ssh\",\"<vm>\",\"-c\",\"...\"]) or via ansible-playbook. Prefer direct argv arrays without sh -c."
-	if mode == ShellModeSandbox {
+	switch mode {
+	case ShellModeSandbox:
 		desc = "Execute a command inside an air-gapped (--network=none --cap-drop=ALL) container with work_dir mounted at /workspace. Prefer direct argv arrays."
+	case ShellModeReadOnly:
+		desc = "Execute a strictly read-only live discovery/audit command (e.g. kubectl get/describe/diff/logs, helm list/status, tk diff/eval, tofu plan/validate, aws describe-*/list-*, gcloud/az/doctl list/describe, docker ps/inspect, git status/diff, ss, ip addr/route, dig, df, free). Mutating verbs, file redirections, and raw secret dumps are blocked. Prefer direct argv arrays without sh -c."
 	}
 	return providers.ToolDef{
 		Type: "function",
@@ -373,6 +384,13 @@ func (se *shellExecutor) Execute(ctx context.Context, rawArgs string) (output st
 	}
 
 	switch se.mode {
+	case ShellModeReadOnly:
+		if roErr := EvaluateReadOnlyShellPolicy(cleaned); roErr != nil {
+			return "", summary, roErr
+		}
+		out, execErr := se.execOnHost(ctx, cleaned, timeout)
+		return out, summary, execErr
+
 	case ShellModeSandbox:
 		out, execErr := se.execInSandboxContainer(ctx, cleaned, timeout)
 		return out, summary, execErr
