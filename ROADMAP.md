@@ -1,37 +1,52 @@
-# Galt (GaltOps) Roadmap (Reference Only — Do Not Implement in Phase 1)
+# Galt (`galtops.com`) Product & Engineering Roadmap
 
-This document captures the full multi-phase vision for **Galt** (`galt`, by **GaltOps**, `galtops.com`).
+This roadmap tracks the open-core **Galt** CLI runtime (`Apache-2.0`) alongside its commercial **Pro Production & Migration Cartridges** (`.cartridge.enc` v2), **GaltForge** private-VPC companion appliance, and **GaltOps** control plane.
 
-**Scope rule for coding agents:** Implement **Phase 1 only** per `PHASE1_PROMPT.md`. Preserve the architectural seams below (`capability_tag`, `trainable` provenance flags, `AdapterLoader` hooks, and `cartridge.v1alpha1` fields) so later phases slot in without rewrites.
-
----
-
-## Target Split (The 60/40 Symbiosis Model)
-- **~60% Routine Execution:** Local micro-models (soft cartridges first, LoRA adapters later) + verified SQLite recipe cache + deterministic checks.
-- **~40% Complex Reasoning:** Frontier subscriptions (`agy`, Cursor `agent`, `claude` until expiration) for architecture, ambiguous debugging, and grading rubrics.
-- **Clean-Room Rule:** Proprietary outputs (`tos_class = 'proprietary'`) are hard-locked to `trainable = 0` in Go and SQLite. They can help your private local cache, never shared training sets or published weights.
+See [GOVERNANCE.md](GOVERNANCE.md) for the exact Open-Core vs. Commercial boundary charter and [ADR-001](docs/architecture/ADR-001-clean-room-provenance.md) for clean-room training provenance rules.
 
 ---
 
-## Phase 1: Core Harness & Clean-Room Store *(Current Build)*
-- Zero-CGO Go binary (`ncruces/go-sqlite3` + `sqlite-vec-go-bindings/ncruces`) with WAL, FTS5, and `vec0` RRF search.
-- Provider registry with `enabled`, `expires_at` (e.g., Claude expiring `2027-01-02`), `monthly_cap_usd`, and OpenRouter disabled stub.
-- Soft Cartridge loader (`cartridge.yaml` `v1alpha1`, `system.md`, `recipes.jsonl`).
-- Basic CLI (`init`, `providers list`, `cartridge load`, `cache search`, `run --dry-run`) and provenance unit tests.
+## Completed Foundation (`v0.1` – `v0.3` on `main`)
 
-## Phase 2: Context Pruner, Batcher & MCP
-- Deterministic local context pruning (`ripgrep`, `git diff`, AST/symbol extraction) + token budget estimation before cloud calls.
-- Tier 1 (Architect) → Tier 2 (Pruner/Batcher) → Tier 3 (Worker) batching to amortize CLI cold-start tax.
-- `llama-server` dynamic LoRA hot-swap client (`AdapterLoader` seam) alongside Ollama `/v1`.
-- Standard MCP tool bindings (`modelcontextprotocol/go-sdk`) and post-run verification gates (`go test`, `terraform validate`, `ansible-playbook --check`).
+### Core Zero-CGO Runtime, Hybrid Store & 3-Tier Policy
+- **Static Zero-CGO Binary (`CGO_ENABLED=0`):** Embedded WASM SQLite 3.47 (`schema v5`, WAL mode) with hybrid `FTS5` BM25 + `sqlite-vec` (`vec0`) Reciprocal Rank Fusion (RRF) recipe search and zero-side-effect `galt version --json` / `galt doctor` probes.
+- **Vendor-Agnostic Inference & 3-Tier Commercial Policy:** Standardized `/v1` local/OSS inference (Ollama, vLLM, `llama-server`, SGLang, LiteLLM, or turnkey GaltForge), fail-closed 1-human-1-seat official CLI escalation (`user_cli_delegate`), and budget-capped BYOK cloud APIs.
+- **Shadow-Mode Safety & Earned Autonomy:** Copy-on-write `ShadowOverlay` (`0` bytes mutated before approval), deterministic pre-flight and mid-loop credential redaction, sensitive credential-file read/search blocking, `--auto-approve-verified` confidence floors, and atomic filesystem rollback (`galt undo`).
 
-## Phase 3: Idle-Time Critic & Community Packaging
-- Background `review_queue` worker on local GPUs to refine brittle/high-use recipes and re-verify deterministically.
-- `galt eval` runner comparing raw Base Sockets against Cartridges.
-- Sandboxed verification (rootless Podman/Docker with `--network=none`) for untrusted community Cartridges.
-- Clean-room JSONL exporter strictly filtered to `trainable = 1 AND verified_pass = 1` and permissive licenses.
+### Multi-Agent DAG Batcher, Diagrams, Sandboxed Eval & QLoRA Forge
+- **Parallel Multi-Agent Execution:** Kahn topological DAG batcher (`galt batch --concurrency`) and in-loop `run_subagents` (`explore` read-only + `execute` file-disjoint write locks), plus Streamable-HTTP & `stdio` MCP server (`galt mcp serve`) and Neovim integration (`galt.nvim`).
+- **Zero-CGO Engineering Diagrams:** Native Mermaid, D2, Graphviz DOT, and SVG rendering (`galt diagram render` -> `.svg` & `.png`).
+- **Self-Improvement & Clean-Room QLoRA Pipeline:** Air-gapped rootless container verification (`--sandbox docker|podman`), `galt eval` A/B Socket-vs-Cartridge benchmarks, `galt critic` recipe refinement, SHA-256-attested SFT/DPO dataset export (`galt export training`), and containerized QLoRA GGUF training (`galt cartridge train`).
 
-## Phase 4: The Micro-Model Forge & Registry
-- Pinned Apache-2.0 / MIT **Base Sockets** across VRAM tiers (Edge/Laptop, Workstation, Dual-GPU/SMB).
-- Containerized QLoRA training pipeline (e.g., Unsloth + `llama.cpp` GGUF conversion) using permissive open-weight teachers and deterministic rejection sampling.
-- Automated benchmark gating before publishing `mode: adapter` Cartridges (`adapter.gguf`) to a public registry.
+### Enterprise CI/CD, Multi-Vendor Event Triage, Consent-First Feedback & `.cartridge.enc` v2 Runtime
+- **Stateless Zero-Init CI/CD:** `--ci`, `--timeout`, deterministic CI exit codes (`0/2/3/4/10/20`), `--shell readonly`, and structured `json`, `sarif` (2.1.0), and `junit` outputs (`--report-out`, `--diff-out`).
+- **Cross-Cartridge Discovery & FinOps Chaining:** Typed `galtops.com/v1alpha1` `InfraFacts` (`--emit-facts`, `--facts`) and `BudgetConstraints` (`--constraints`) contracts.
+- **Hardened Event Triage & Checkpoints:** Declarative `triggers:` + `--event-file` (64 KiB cap, random untrusted nonce tags, field allowlists) across Alertmanager, Grafana, Datadog, Nagios, and Slack with drift-checked single-use `galt resume <checkpoint_id>`.
+- **Consent-First Feedback & Opt-In Telemetry:** Dry-run inspectable `galt feedback submit` and strictly opt-in anonymized `galt telemetry` (`off` by default, `DO_NOT_TRACK=1` honored).
+- **Commercial Cartridge Runtime (`M1` / `M2` / `M3a`):** Verify-before-parse raw-frame Ed25519 signature checks, per-customer X25519 HKDF-SHA256 `.cartridge.enc` v2 in-RAM decryption, plaintext auditable `verification.commands`, embedder-mismatch BM25F/lazy-re-embed fallback, sticky `GaltOps-Commercial` ADR-001 taint isolation, and offline-verifiable `EntitlementManifest` lease sync (`galt cartridge sync` + `--from-file` air-gap support).
+- **24 Day-1 Apache-2.0 Base Cartridges (`92` Clean-Room Starter Recipes):** Core Linux/containers/OpenTofu/Ansible/Tanka/Helm-Kustomize/Vault/mise/diagrams/Go/Python/Rust plus Wave 1 infrastructure/network discovery, FinOps budget guardrails, AWS/GCP/Azure/Cloudflare/DigitalOcean foundations, observability, alert triage, PostgreSQL, and CI/CD pipelines.
+
+---
+
+## Next Milestone — `v0.4`: Commercial Pro Cartridge Catalog & Entitlement Backend
+
+*All new Cartridge work follows the [GOVERNANCE.md](GOVERNANCE.md) Pre-Implementation Tier Classification Gate (Open-Core Base vs. Private Commercial Pro agreed and specced before coding).*
+
+- **Private Pro Cartridge Repository & Build Pipeline (`galtops/galt-pro-cartridges`):**
+  - Separate closed-source source repository and automated `.cartridge.enc` v2 fulfillment/watermarking pipeline (`bundle_serial` ledger + per-customer/fleet X25519 wrapping).
+  - **Initial Pro Cartridge Packs (Early Access / Design-Partner Preview):**
+    1. `pro:k8s-operator-migrations` — Zero-deletion Helm/Kustomize -> Tanka live migration packs for CloudNativePG, GitHub ARC Scale Sets, cert-manager, kube-prometheus-stack, and OpenBao/Vault.
+    2. `pro:db-patroni-ha` & `pro:vault-raft-dr` — Patroni + Consul/etcd split-brain recovery, zero-downtime major Postgres logical-replication upgrades, and Raft quorum recovery.
+    3. `pro:cloud-cis-soc2` & `pro:aws-eks-landing-zone` — CIS/SOC2/HIPAA multi-cloud remediation packs and production EKS + OIDC/IRSA + Calico blueprints.
+    4. `pro:triage-sre-runbooks` & `pro:finops-cur-remediation` — Deep multi-signal SRE incident correlation runbooks and AWS CUR / GCP BigQuery egress & NAT cost-elimination packs.
+- **`galtops.com` Entitlement, Seat/CI/AMI Metering (`M3b`) & R2 TTL Feedback Intake:**
+  - Scoped token issuance & revocation (`galt_seat_...`, `galt_ci_...`, `galt_ami_...`) backed by Stripe seat/CI bands.
+  - Zero-egress object-storage intake for opt-in `galt feedback` (`30d` hard lifecycle TTL + immediate delete-on-resolution) and anonymized pilot telemetry (`14d` hard lifecycle TTL).
+
+---
+
+## Future Milestones — `v0.5+`: Team Control Plane & Closed-Loop Incident Gateways
+
+- **Shared Team Clean-Room Recipe Registry:** Sync verified, ADR-001-attested internal recipes across an engineering organization's workstations and CI runners without leaking proprietary lineage.
+- **Centralized Slack / PagerDuty / Alertmanager Approval Gateway:** Self-hosted VPC or SaaS webhook intake that executes headless `--mode shadow` triage, posts scrubbed unified diffs to chat/incident channels, enforces RBAC / two-person `APPROVE` policies on `prod` targets, and records immutable SOC2 change-approval audit logs.
+- **Zero-Data-Retention Crown-Jewel Retrieval API *(Optional Enterprise Tier)*:** Hosted retrieval option for ultra-sensitive runbook corpora where pre-scrubbed problem embeddings return top-3 hints without storing customer prompts or distributing the full corpus to endpoints.
