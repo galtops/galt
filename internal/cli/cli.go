@@ -110,6 +110,8 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		err = a.runCartridge(ctx, args[1:])
 	case "cache":
 		err = a.runCache(ctx, args[1:])
+	case "db":
+		err = a.runDB(ctx, args[1:])
 	case "run":
 		err = a.runTask(ctx, args[1:])
 	case "escalations", "escalation":
@@ -168,6 +170,7 @@ Usage:
   %s cartridge install <archive.cartridge.tar.gz|.cartridge.enc> [--dest ~/.config/%s/cartridges] [--force] [--no-embed]
   %s cartridge <sockets|train> ... [--promote] [--dry-run]
   %s cache search "<query>" [--tag <capability_tag>] [--limit <n>] [--include-flagged] [--no-embed]
+  %s db <stats|executions|recipes|show <id>|query "<SELECT...>"|exec --writable [--yes] "<SQL>"> [--db <file>] [--config-dir <dir>] [--json]
   %s tokenize --model <tag> [--file <path> | "<text>"] [--verify-oracle] [--config-dir <dir>]
   %s prune --work-dir <dir> [--prompt "<task>"] [--budget 8192] [--json] [--config-dir <dir>]
   %s run --tag <capability_tag> (--prompt "<task>" | --prompt-file <file> | --event-file <alert.json>) [--ci] [--output text|json|sarif|junit] [--report-out <file>] [--diff-out <file.patch>] [--facts <infra.json>] [--emit-facts <infra.json>] [--constraints <budget.yaml>] [--shell off|readonly|sandbox|prompt|auto] [--mode shadow|apply] [--auto-approve-verified] [--verify --work-dir <dir>]
@@ -198,6 +201,7 @@ Base Cartridges (24 Apache-2.0):
 		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,
 		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,
 		brand.AppName, brand.AppName, brand.AppName, brand.AppName, brand.AppName,
+		brand.AppName,
 	)
 }
 
