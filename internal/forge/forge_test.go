@@ -633,12 +633,16 @@ func TestExportTrainingDataset_SecondLayerDefenseInDepthFailsClosed(t *testing.T
 		_, err = rawDB.ExecContext(ctx, `
 			INSERT INTO executions (
 				id, project_name, task_tier, capability_tag, provider_id, model_name,
-				tos_class, proprietary_lineage, verify_status, verified_pass,
-				source_license, trainable, prompt_text, output_text, created_at
+				origin_class, billing_privacy_tier,
+				tos_class, proprietary_lineage, judge_tainted, verify_status, verified_pass,
+				source_license, trainable, training_eligible, training_judge_eligible,
+				prompt_text, output_text, created_at
 			) VALUES (
 				'tampered-gemma3-row', 'default', 'local', 'lang:go', 'ollama_local', 'gemma3:27b',
-				'open_permissive', 0, 'passed', 1,
-				'Apache-2.0', 1, 'Write parser', 'package parser', '2026-12-24T19:00:00Z'
+				'local_ollama', 'local',
+				'open_permissive', 0, 0, 'passed', 1,
+				'Apache-2.0', 1, 1, 1,
+				'Write parser', 'package parser', '2026-12-24T19:00:00Z'
 			)
 		`)
 		if err != nil {

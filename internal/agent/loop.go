@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/galtops/galt/internal/diagrams"
+	"github.com/galtops/galt/internal/provenance"
 	"github.com/galtops/galt/internal/providers"
 )
 
@@ -32,6 +33,11 @@ const (
 // ErrMaxTurnsExceeded is returned when an agent tool loop reaches MaxTurns
 // without emitting a final non-tool-call assistant answer.
 var ErrMaxTurnsExceeded = errors.New("agent: maximum tool-loop turns reached")
+
+// ErrModelRefusal is returned immediately when an upstream model terminates a
+// turn due to a safety, content-filter, or policy refusal (automatic retries are
+// hard-disabled to prevent anti-distillation / abuse-classifier blocks).
+var ErrModelRefusal = errors.New("agent: model stopped due to safety or policy refusal (automatic retries disabled)")
 
 // ExternalToolset decouples internal/agent from internal/mcp while allowing
 // Cartridge MCP tools to merge seamlessly with built-in workspace primitives.
@@ -158,22 +164,27 @@ type LoopRequest struct {
 // LoopResult captures the final response, aggregated token usage, vision policy
 // outcomes, and per-turn KV-cache telemetry across a completed loop.
 type LoopResult struct {
-	FinalText             string
-	ResolvedModel         string
-	TotalUsage            providers.TokenUsage
-	SubagentUsage         providers.TokenUsage
-	TotalLatencyMS        int64
-	Compactions           int
-	Turns                 []TurnTelemetry
-	VisionPolicies        []providers.VisionRoutingPolicy
-	ModifiedFiles         []string
-	HostShellCommandsRun  int
-	SubagentsLaunched     int
-	PatternsScrubbed      int
-	SensitiveReadsBlocked int
-	LastCleanVerifyPassed bool
-	PausedHistory         []providers.Message
-	PendingHumanQuestion  *HumanQuestion
+	FinalText                  string
+	ResolvedModel              string
+	RequestedModel             string
+	ServedModelVersion         string
+	OriginClass                provenance.OriginClass
+	BillingPrivacyTier         provenance.BillingPrivacyTier
+	OpenRouterTrainingVerified bool
+	TotalUsage                 providers.TokenUsage
+	SubagentUsage              providers.TokenUsage
+	TotalLatencyMS             int64
+	Compactions                int
+	Turns                      []TurnTelemetry
+	VisionPolicies             []providers.VisionRoutingPolicy
+	ModifiedFiles              []string
+	HostShellCommandsRun       int
+	SubagentsLaunched          int
+	PatternsScrubbed           int
+	SensitiveReadsBlocked      int
+	LastCleanVerifyPassed      bool
+	PausedHistory              []providers.Message
+	PendingHumanQuestion       *HumanQuestion
 }
 
 // RunLoop executes a KV-cache-deterministic multi-turn tool loop over a
@@ -276,6 +287,36 @@ func RunLoop(ctx context.Context, req LoopRequest) (LoopResult, error) {
 	prematureQuestionRetries := 0
 	evictedTurn1Images := false
 	sawUncommittedBilledTurn := false
+	sawORTrainingVerified := false
+	sawNonVerifiedOR := false
+	recordRespProvenance := func(resp providers.TurnResponse) {
+		if strings.TrimSpace(resp.RequestedModel) != "" {
+			res.RequestedModel = strings.TrimSpace(resp.RequestedModel)
+		} else if res.RequestedModel == "" {
+			res.RequestedModel = strings.TrimSpace(req.Model)
+		}
+		if strings.TrimSpace(resp.ServedModelVersion) != "" {
+			res.ServedModelVersion = strings.TrimSpace(resp.ServedModelVersion)
+		} else if strings.TrimSpace(resp.Model) != "" {
+			res.ServedModelVersion = strings.TrimSpace(resp.Model)
+		}
+		if resp.OriginClass != "" {
+			res.OriginClass = resp.OriginClass
+		}
+		if resp.BillingPrivacyTier != "" {
+			res.BillingPrivacyTier = resp.BillingPrivacyTier
+		}
+		if resp.OriginClass == provenance.OriginOpenRouterOpenWeight {
+			if resp.OpenRouterTrainingVerified {
+				sawORTrainingVerified = true
+			} else {
+				sawNonVerifiedOR = true
+			}
+		} else if resp.OriginClass != "" && resp.OriginClass != provenance.OriginLocalOllama {
+			sawNonVerifiedOR = true
+		}
+		res.OpenRouterTrainingVerified = sawORTrainingVerified && !sawNonVerifiedOR
+	}
 	lastActualTotalContext := 0
 	autoVerifyRetries := 0
 	maxAutoVerify := req.MaxAutoVerifyRetries
@@ -316,6 +357,7 @@ func RunLoop(ctx context.Context, req LoopRequest) (LoopResult, error) {
 			AutoLease: req.AutoLease,
 		})
 		if err != nil {
+			recordRespProvenance(resp)
 			// Preserve any billed token/USD usage reported before or during the failing turn
 			// (e.g. post-turn metered cap breach after Turn 1..K) so callers persist exact spend.
 			if resp.Usage.PromptTokens > 0 || resp.Usage.OutputTokens > 0 || resp.Usage.EstCostUSD > 0 {
@@ -339,6 +381,7 @@ func RunLoop(ctx context.Context, req LoopRequest) (LoopResult, error) {
 			return res, fmt.Errorf("agent turn %d: %w", turn, err)
 		}
 
+		recordRespProvenance(resp)
 		latency := resp.LatencyMS
 		if latency <= 0 {
 			latency = time.Since(turnStart).Milliseconds()
@@ -382,6 +425,19 @@ func RunLoop(ctx context.Context, req LoopRequest) (LoopResult, error) {
 
 		// Terminal turn: assistant answered with zero tool calls.
 		if len(resp.ToolCalls) == 0 {
+			if isSafetyOrPolicyRefusal(resp.FinishReason) {
+				res.Turns = append(res.Turns, tMetric)
+				res.FinalText = cleanAssistantText
+				res.ModifiedFiles = sortedKeys(modifiedSet)
+				if wsTools != nil {
+					res.PatternsScrubbed = wsTools.PatternsScrubbed()
+					res.SensitiveReadsBlocked = wsTools.SensitiveReadsBlocked()
+				}
+				if shellExec != nil {
+					res.HostShellCommandsRun = shellExec.hostRuns
+				}
+				return res, fmt.Errorf("%w (finish_reason=%q)", ErrModelRefusal, resp.FinishReason)
+			}
 			if !req.ReadOnlyTools && req.ShadowOverlay == nil && prematureQuestionRetries < 2 && turn < maxTurns &&
 				(lastTurnHadToolError || len(modifiedSet) == 0) && isPrematureProceedQuestion(cleanAssistantText) {
 				prematureQuestionRetries++
@@ -1152,6 +1208,15 @@ func compactMessageHistory(
 // stripResidualThinkBlocks strips any inline <think>...</think> blocks from s
 // so scratchpad reasoning never leaks into multi-turn assistant history even
 // when a custom TurnCompleter does not pre-split ReasoningContent.
+func isSafetyOrPolicyRefusal(finishReason string) bool {
+	switch strings.ToLower(strings.TrimSpace(finishReason)) {
+	case "refusal", "safety", "prohibited_content", "recitation", "blocklist", "spii", "content_filter", "image_safety":
+		return true
+	default:
+		return false
+	}
+}
+
 func stripResidualThinkBlocks(s string) string {
 	cur := s
 	for {

@@ -23,16 +23,21 @@ const (
 // GoogleGeminiConfig configures a native commercial Google Gemini REST API
 // (/v1beta/models/{model}:generateContent) TurnCompleter client.
 type GoogleGeminiConfig struct {
-	ID           string
-	Kind         provenance.ProviderKind
-	TOSClass     provenance.TOSClass
-	Enabled      bool
-	BaseURL      string
-	APIKey       string
-	APIKeyEnv    string
-	DefaultModel string
-	Headers      map[string]string
-	HTTPClient   *http.Client
+	ID                 string
+	Kind               provenance.ProviderKind
+	TOSClass           provenance.TOSClass
+	BillingTier        string
+	PrivacyTier        provenance.BillingPrivacyTier
+	CommercialMode     bool
+	RequirePaidBilling bool
+	RequireZDR         bool
+	Enabled            bool
+	BaseURL            string
+	APIKey             string
+	APIKeyEnv          string
+	DefaultModel       string
+	Headers            map[string]string
+	HTTPClient         *http.Client
 }
 
 // GoogleGeminiClient implements TurnCompleter, ModelLister, ContextDetector,
@@ -167,6 +172,9 @@ func (c *GoogleGeminiClient) CompleteTurn(ctx context.Context, req TurnRequest) 
 	if err != nil {
 		return TurnResponse{}, err
 	}
+	if err := c.validateBillingAndZDR(model); err != nil {
+		return TurnResponse{}, err
+	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return TurnResponse{}, fmt.Errorf("google_gemini (%s) marshal request: %w", c.cfg.ID, err)
@@ -256,12 +264,31 @@ func (c *GoogleGeminiClient) CompleteTurn(ctx context.Context, req TurnRequest) 
 		outTokens = wire.UsageMetadata.TotalTokenCount - wire.UsageMetadata.PromptTokenCount
 	}
 
+	effPrivacy := c.cfg.PrivacyTier
+	if strings.EqualFold(strings.TrimSpace(c.cfg.BillingTier), "unpaid_consumer") {
+		effPrivacy = provenance.PrivacyUnpaidConsumer
+	} else if effPrivacy == "" {
+		if c.cfg.RequireZDR {
+			effPrivacy = provenance.PrivacyPaidZDR
+		} else {
+			effPrivacy = provenance.PrivacyPaidStandard
+		}
+	}
+	servedVer := cleanGeminiModelID(wire.ModelVersion)
+	if servedVer == "" {
+		servedVer = resolvedModel
+	}
+
 	return TurnResponse{
-		Text:             strings.TrimSpace(strings.Join(textParts, "\n")),
-		ReasoningContent: strings.TrimSpace(strings.Join(thoughtParts, "\n\n")),
-		ToolCalls:        toolCalls,
-		FinishReason:     finishReason,
-		Model:            resolvedModel,
+		Text:               strings.TrimSpace(strings.Join(textParts, "\n")),
+		ReasoningContent:   strings.TrimSpace(strings.Join(thoughtParts, "\n\n")),
+		ToolCalls:          toolCalls,
+		FinishReason:       finishReason,
+		Model:              resolvedModel,
+		RequestedModel:     cleanGeminiModelID(model),
+		ServedModelVersion: servedVer,
+		OriginClass:        provenance.OriginPaidAPIFirstParty,
+		BillingPrivacyTier: effPrivacy,
 		Usage: TokenUsage{
 			PromptTokens:    wire.UsageMetadata.PromptTokenCount,
 			OutputTokens:    outTokens,
@@ -270,6 +297,28 @@ func (c *GoogleGeminiClient) CompleteTurn(ctx context.Context, req TurnRequest) 
 		},
 		LatencyMS: latencyMS,
 	}, nil
+}
+
+func (c *GoogleGeminiClient) validateBillingAndZDR(model string) error {
+	bt := strings.ToLower(strings.TrimSpace(c.cfg.BillingTier))
+	isVertex := strings.Contains(strings.ToLower(c.baseURL), "aiplatform.googleapis.com")
+	if bt == "unpaid_consumer" && (c.cfg.CommercialMode || c.cfg.RequirePaidBilling || c.cfg.RequireZDR || c.cfg.PrivacyTier == provenance.PrivacyPaidZDR) {
+		return fmt.Errorf("google_gemini (%s): %w (billing_tier=unpaid_consumer cannot be used in commercial/paid-required/ZDR mode)", c.cfg.ID, ErrUnpaidAPITierBlocked)
+	}
+	if c.cfg.RequirePaidBilling && bt != "paid_verified" && !isVertex {
+		return fmt.Errorf("google_gemini (%s): %w (set billing_tier: paid_verified after linking an active Cloud Billing account, or use a Vertex AI endpoint)", c.cfg.ID, ErrUnpaidAPITierBlocked)
+	}
+	if c.cfg.RequireZDR || c.cfg.PrivacyTier == provenance.PrivacyPaidZDR {
+		lowBase := strings.ToLower(c.baseURL)
+		lowModel := strings.ToLower(strings.TrimSpace(model))
+		if strings.Contains(lowBase, "interactions") ||
+			strings.Contains(lowBase, "cachedcontents") ||
+			strings.Contains(lowModel, "live") ||
+			strings.Contains(lowModel, "managed") {
+			return fmt.Errorf("google_gemini (%s): %w (Gemini Live / Managed Agents / stateful cache endpoints do not support ZDR)", c.cfg.ID, ErrZDRRequiredUnsupported)
+		}
+	}
+	return nil
 }
 
 // CountTurnTokens queries Google Gemini's native 0-generation token-counting

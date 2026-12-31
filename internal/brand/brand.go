@@ -30,6 +30,15 @@ const (
 	// handoffs when commercial_mode is active.
 	AllowUserCLIDelegateEnvVar = "GALT_ALLOW_USER_CLI_DELEGATE"
 
+	// AllowOpenRouterTrainingEnvVar is the brand-scoped kill switch / opt-in env var
+	// governing whether an explicitly configured OpenRouter open-weight training lane
+	// may produce training-eligible records (default: false / local-only).
+	AllowOpenRouterTrainingEnvVar = "GALT_ALLOW_OPENROUTER_TRAINING"
+
+	// RawAllowOpenRouterTrainingEnvVar is the vendor-neutral kill switch alias
+	// (`ALLOW_OPENROUTER_TRAINING=false` forces local-only training eligibility).
+	RawAllowOpenRouterTrainingEnvVar = "ALLOW_OPENROUTER_TRAINING"
+
 	// CLIDelegateNoticeAckFileName records that the one-line operator CLI delegation
 	// compliance notice has been displayed for the active config directory.
 	CLIDelegateNoticeAckFileName = ".user_cli_delegate_notice_ack"

@@ -20,8 +20,10 @@ import (
 )
 
 const (
-	defaultCLITimeout = 1200 * time.Second // 20m default for complex multi-file / VM-provisioning frontier delegations
-	maxCLIOutputBytes = 4 << 20            // 4 MiB stdout/stderr cap per subprocess
+	defaultCLITimeout           = 1200 * time.Second // 20m default for complex multi-file / VM-provisioning frontier delegations
+	maxCLIOutputBytes           = 4 << 20            // 4 MiB stdout/stderr cap per subprocess
+	defaultAgyMinCallInterval   = 3 * time.Second    // Anti-burst spacing between agy subprocess calls
+	defaultCLIRateLimitCooldown = 5 * time.Minute    // Backoff window after 429 / RESOURCE_EXHAUSTED
 )
 
 // CLIRunnerConfig configures a headless CLI worker (agy, agent, claude, codex).
@@ -32,22 +34,37 @@ type CLIRunnerConfig struct {
 	CommercialMode        bool
 	AllowUserCLIDelegate  bool
 	DisallowedByAllowlist bool
+	StrictSubagentOnly    bool // Enforces single-user workspace-subagent rules (no bare empty-WorkDir / review / daemon calls)
 	ExpiresAt             *time.Time
 	ColdStartToks         int
 	Command               []string
 	StdinPrompt           bool
 	OutputFormat          string // cursor_json | claude_json | agy_json | codex_jsonl | text
 	DefaultTimeout        time.Duration
+	MinCallInterval       *time.Duration
+	RateLimitCooldown     time.Duration
 	NowFunc               func() time.Time
+	SleepFunc             func(context.Context, time.Duration) error
 }
 
 // CLIRunner executes bounded subagent tasks via os/exec with context timeouts,
-// per-workdir serialization, hard 1-seat concurrency clamping in commercial_mode,
-// bounded output buffers, and structured token-usage parsing.
+// per-workdir serialization, hard 1-seat concurrency clamping, anti-ban rate
+// spacing & 403 fail-stop circuit breaking, bounded output buffers, and
+// structured token-usage parsing.
 type CLIRunner struct {
-	cfg        CLIRunnerConfig
-	seatSem    chan struct{}
-	compliance CLIComplianceDescriptor
+	cfg               CLIRunnerConfig
+	isAgy             bool
+	isRealAgyBinary   bool
+	minCallInterval   time.Duration
+	rateLimitCooldown time.Duration
+	seatSem           chan struct{}
+	compliance        CLIComplianceDescriptor
+
+	circuitMu        sync.Mutex
+	lastCompletedAt  time.Time
+	trippedPermanent bool
+	trippedUntil     time.Time
+	trippedReason    string
 }
 
 type workDirLockEntry struct {
@@ -68,6 +85,19 @@ var ErrCLIOutputOverflow = errors.New("cli_runner: subprocess stdout exceeded 4 
 // while marking its JSON result envelope as failed ("is_error": true or
 // "subtype": "error"), such as blocked tool permissions or cancelled turns.
 var ErrCLIEnvelopeError = errors.New("cli_runner: cli reported is_error=true in JSON result")
+
+// ErrCLITOSOrAuthForbidden is tripped permanently for the process lifetime when
+// a CLI subagent returns HTTP/gRPC 403, PERMISSION_DENIED, or a Terms-of-Service
+// suspension signal so automated retries/waves never hammer a flagged account.
+var ErrCLITOSOrAuthForbidden = errors.New("cli_runner: fail-stop 403/PERMISSION_DENIED/ToS block from CLI upstream (circuit tripped; automatic retries disabled)")
+
+// ErrCLIRateLimited is returned when a CLI subagent reports 429 / RESOURCE_EXHAUSTED
+// or is inside its post-429 backoff cooldown window.
+var ErrCLIRateLimited = errors.New("cli_runner: CLI rate-limit / quota cooldown active (429 RESOURCE_EXHAUSTED)")
+
+// ErrCLIBareCompletionForbidden is returned when `agy` is invoked without a task
+// workspace directory or inside a headless daemon / bare classifier wrapper.
+var ErrCLIBareCompletionForbidden = errors.New("cli_runner: agy must run strictly as a single-user workspace subagent (bare text/classifier or daemon wrapper calls forbidden)")
 
 func acquireWorkDirLock(ctx context.Context, dir string) (func(), error) {
 	key := "."
@@ -134,12 +164,48 @@ func NewCLIRunner(cfg CLIRunnerConfig) (*CLIRunner, error) {
 	if cfg.NowFunc == nil {
 		cfg.NowFunc = time.Now
 	}
+	if cfg.SleepFunc == nil {
+		cfg.SleepFunc = func(ctx context.Context, d time.Duration) error {
+			if d <= 0 {
+				return nil
+			}
+			t := time.NewTimer(d)
+			defer t.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-t.C:
+				return nil
+			}
+		}
+	}
+	binLower := strings.ToLower(strings.TrimSuffix(filepath.Base(strings.TrimSpace(cfg.Command[0])), ".exe"))
+	isRealAgy := binLower == "agy"
+	isAgy := isRealAgy ||
+		strings.EqualFold(strings.TrimSpace(cfg.OutputFormat), "agy_json") ||
+		strings.Contains(strings.ToLower(strings.TrimSpace(cfg.ID)), "agy")
+	minInterval := time.Duration(0)
+	if cfg.MinCallInterval != nil {
+		if *cfg.MinCallInterval > 0 {
+			minInterval = *cfg.MinCallInterval
+		}
+	} else if isRealAgy {
+		minInterval = defaultAgyMinCallInterval
+	}
+	cooldown := cfg.RateLimitCooldown
+	if cooldown <= 0 {
+		cooldown = defaultCLIRateLimitCooldown
+	}
 	sem := make(chan struct{}, 1)
 	sem <- struct{}{}
 	return &CLIRunner{
-		cfg:        cfg,
-		seatSem:    sem,
-		compliance: DescribeCLICompliance(cfg.ID, cfg.Command),
+		cfg:               cfg,
+		isAgy:             isAgy,
+		isRealAgyBinary:   isRealAgy,
+		minCallInterval:   minInterval,
+		rateLimitCooldown: cooldown,
+		seatSem:           sem,
+		compliance:        DescribeCLICompliance(cfg.ID, cfg.Command),
 	}, nil
 }
 
@@ -150,6 +216,13 @@ func (r *CLIRunner) DefaultModel() string                { return r.cfg.ID }
 func (r *CLIRunner) CommercialTier() string              { return CommercialTier2UserCLIDelegate }
 func (r *CLIRunner) MaxSeatConcurrency() int             { return 1 }
 func (r *CLIRunner) Compliance() CLIComplianceDescriptor { return r.compliance }
+func (r *CLIRunner) IsAgy() bool                         { return r.isAgy }
+func (r *CLIRunner) OriginClass() provenance.OriginClass {
+	if r.isAgy {
+		return provenance.OriginAgySubagent
+	}
+	return provenance.OriginCLISubagent
+}
 
 // ValidateCommercialCall enforces all Tier-2 licensing & ToS technical guardrails
 // fail-closed whenever commercial_mode is active.
@@ -205,6 +278,28 @@ func (r *CLIRunner) DelegateTask(ctx context.Context, brief TaskBrief) (Delegati
 		return DelegationResult{}, fmt.Errorf("cli_runner (%s): task prompt is required", r.cfg.ID)
 	}
 
+	// Strict `agy` subagent boundary (enforced in BOTH commercial_mode=false and true):
+	// never expose `agy` to headless daemons (`mcp serve`), never wrap `agy` as a bare
+	// `VERDICT:` classifier inside ReviewWorkspace, and require a real workspace directory
+	// on `agy` binary invocations so `agy -p` is never treated as a bare text-completion proxy.
+	if r.isAgy {
+		if seat, hasSeat := SeatContextFrom(ctx); hasSeat {
+			if seat.DaemonOrWebhook {
+				return DelegationResult{}, fmt.Errorf("%w (%s: headless daemon/MCP trigger %q forbidden)", ErrCLIBareCompletionForbidden, r.cfg.ID, seat.TriggerSource)
+			}
+			if seat.TriggerSource == "workspace_review" {
+				return DelegationResult{}, fmt.Errorf("%w (%s: wrapping agy as a bare review classifier is forbidden)", ErrCLIBareCompletionForbidden, r.cfg.ID)
+			}
+		}
+		if (r.isRealAgyBinary || r.cfg.StrictSubagentOnly) && strings.TrimSpace(brief.WorkDir) == "" {
+			return DelegationResult{}, fmt.Errorf("%w (%s: non-empty work_dir required for task-executing subagent)", ErrCLIBareCompletionForbidden, r.cfg.ID)
+		}
+	}
+
+	if err := r.checkCircuitBreaker(now); err != nil {
+		return DelegationResult{}, err
+	}
+
 	timeout := brief.Timeout
 	if timeout <= 0 {
 		timeout = r.cfg.DefaultTimeout
@@ -212,14 +307,20 @@ func (r *CLIRunner) DelegateTask(ctx context.Context, brief TaskBrief) (Delegati
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Enforce hard concurrency=1 per CLI delegate seat in commercial_mode (even across distinct workDirs).
-	if r.cfg.CommercialMode {
-		select {
-		case <-runCtx.Done():
-			return DelegationResult{}, fmt.Errorf("cli_runner (%s) acquire seat lock: %w", r.cfg.ID, runCtx.Err())
-		case <-r.seatSem:
-			defer func() { r.seatSem <- struct{}{} }()
-		}
+	// Enforce hard concurrency=1 per CLI seat across BOTH personal and commercial modes
+	// so parallel goroutines or distinct workDirs can never burst concurrent user-seat sessions.
+	select {
+	case <-runCtx.Done():
+		return DelegationResult{}, fmt.Errorf("cli_runner (%s) acquire seat lock: %w", r.cfg.ID, runCtx.Err())
+	case <-r.seatSem:
+		defer func() { r.seatSem <- struct{}{} }()
+	}
+
+	if err := r.checkCircuitBreaker(r.cfg.NowFunc().UTC()); err != nil {
+		return DelegationResult{}, err
+	}
+	if err := r.waitMinCallSpacing(runCtx); err != nil {
+		return DelegationResult{}, fmt.Errorf("cli_runner (%s) rate-limit spacing: %w", r.cfg.ID, err)
 	}
 
 	release, err := acquireWorkDirLock(runCtx, brief.WorkDir)
@@ -303,6 +404,10 @@ func (r *CLIRunner) DelegateTask(ctx context.Context, brief TaskBrief) (Delegati
 	runErr := cmd.Run()
 	latencyMS := time.Since(start).Milliseconds()
 	runtime.UnlockOSThread()
+	r.recordCallCompleted()
+
+	originClass := r.OriginClass()
+	privacyTier := provenance.PrivacyUnpaidConsumer
 
 	exitCode := 0
 	if runErr != nil {
@@ -318,29 +423,135 @@ func (r *CLIRunner) DelegateTask(ctx context.Context, brief TaskBrief) (Delegati
 		} else {
 			return DelegationResult{}, fmt.Errorf("cli_runner (%s) exec %q: %w", r.cfg.ID, r.cfg.Command[0], runErr)
 		}
-		return DelegationResult{ExitCode: exitCode, LatencyMS: latencyMS}, fmt.Errorf(
-			"cli_runner (%s) exited %d: %s",
-			r.cfg.ID, exitCode, trimExcerpt(firstNonEmptyStr(stderr.String(), stdout.String()), 400),
-		)
+		combinedDiag := firstNonEmptyStr(stderr.String(), stdout.String())
+		if cbErr := r.inspectAndTripCircuit(combinedDiag); cbErr != nil {
+			return DelegationResult{
+				OriginClass:        originClass,
+				BillingPrivacyTier: privacyTier,
+				ExitCode:           exitCode,
+				LatencyMS:          latencyMS,
+			}, cbErr
+		}
+		return DelegationResult{
+				OriginClass:        originClass,
+				BillingPrivacyTier: privacyTier,
+				ExitCode:           exitCode,
+				LatencyMS:          latencyMS,
+			}, fmt.Errorf(
+				"cli_runner (%s) exited %d: %s",
+				r.cfg.ID, exitCode, trimExcerpt(combinedDiag, 400),
+			)
 	}
 
 	if stdout.truncated || stderr.truncated {
-		return DelegationResult{ExitCode: exitCode, LatencyMS: latencyMS}, fmt.Errorf("%w (%s)", ErrCLIOutputOverflow, r.cfg.ID)
+		return DelegationResult{
+			OriginClass:        originClass,
+			BillingPrivacyTier: privacyTier,
+			ExitCode:           exitCode,
+			LatencyMS:          latencyMS,
+		}, fmt.Errorf("%w (%s)", ErrCLIOutputOverflow, r.cfg.ID)
 	}
 	rawOut := stdout.String()
-	text, model, usage, isErr := parseCLIOutputWithStatus(r.cfg.OutputFormat, rawOut, renderedPrompt, r.cfg.ColdStartToks, r.cfg.ID)
+	text, model, downstreamModel, usage, isErr := parseCLIOutputDetailed(r.cfg.OutputFormat, rawOut, renderedPrompt, r.cfg.ColdStartToks, r.cfg.ID)
 	res := DelegationResult{
-		Text:      text,
-		Model:     model,
-		ExitCode:  exitCode,
-		Usage:     usage,
-		LatencyMS: latencyMS,
+		Text:               text,
+		Model:              model,
+		DownstreamModel:    downstreamModel,
+		OriginClass:        originClass,
+		BillingPrivacyTier: privacyTier,
+		ExitCode:           exitCode,
+		Usage:              usage,
+		LatencyMS:          latencyMS,
 	}
 	if isErr {
 		detail := trimExcerpt(firstNonEmptyStr(stderr.String(), text, rawOut), 400)
+		if cbErr := r.inspectAndTripCircuit(stderr.String() + "\n" + text + "\n" + rawOut); cbErr != nil {
+			return res, cbErr
+		}
 		return res, fmt.Errorf("%w (%s): %s", ErrCLIEnvelopeError, r.cfg.ID, detail)
 	}
 	return res, nil
+}
+
+func (r *CLIRunner) checkCircuitBreaker(now time.Time) error {
+	r.circuitMu.Lock()
+	defer r.circuitMu.Unlock()
+	if r.trippedPermanent {
+		return fmt.Errorf("%w (%s: %s)", ErrCLITOSOrAuthForbidden, r.cfg.ID, r.trippedReason)
+	}
+	if !r.trippedUntil.IsZero() && now.Before(r.trippedUntil) {
+		rem := r.trippedUntil.Sub(now).Round(time.Second)
+		return fmt.Errorf("%w (%s: cooldown %s remaining; %s)", ErrCLIRateLimited, r.cfg.ID, rem, r.trippedReason)
+	}
+	return nil
+}
+
+func (r *CLIRunner) waitMinCallSpacing(ctx context.Context) error {
+	if r.minCallInterval <= 0 {
+		return nil
+	}
+	r.circuitMu.Lock()
+	last := r.lastCompletedAt
+	r.circuitMu.Unlock()
+	if last.IsZero() {
+		return nil
+	}
+	now := r.cfg.NowFunc().UTC()
+	elapsed := now.Sub(last)
+	if elapsed >= r.minCallInterval {
+		return nil
+	}
+	return r.cfg.SleepFunc(ctx, r.minCallInterval-elapsed)
+}
+
+func (r *CLIRunner) recordCallCompleted() {
+	r.circuitMu.Lock()
+	r.lastCompletedAt = r.cfg.NowFunc().UTC()
+	r.circuitMu.Unlock()
+}
+
+func (r *CLIRunner) inspectAndTripCircuit(diag string) error {
+	low := strings.ToLower(diag)
+	if low == "" {
+		return nil
+	}
+	is403OrTOS := strings.Contains(low, "status 403") ||
+		strings.Contains(low, "http 403") ||
+		strings.Contains(low, "\"code\":403") ||
+		strings.Contains(low, "\"code\": 403") ||
+		strings.Contains(low, "403 forbidden") ||
+		strings.Contains(low, "permission_denied") ||
+		strings.Contains(low, "terms of service") ||
+		strings.Contains(low, "tos violation") ||
+		strings.Contains(low, "account suspended") ||
+		strings.Contains(low, "access blocked")
+	if is403OrTOS {
+		excerpt := trimExcerpt(diag, 240)
+		r.circuitMu.Lock()
+		r.trippedPermanent = true
+		r.trippedReason = excerpt
+		r.circuitMu.Unlock()
+		return fmt.Errorf("%w (%s): %s", ErrCLITOSOrAuthForbidden, r.cfg.ID, excerpt)
+	}
+
+	is429OrQuota := strings.Contains(low, "status 429") ||
+		strings.Contains(low, "http 429") ||
+		strings.Contains(low, "\"code\":429") ||
+		strings.Contains(low, "\"code\": 429") ||
+		strings.Contains(low, "429 too many requests") ||
+		strings.Contains(low, "resource_exhausted") ||
+		strings.Contains(low, "rate limit exceeded") ||
+		strings.Contains(low, "quota exceeded")
+	if is429OrQuota {
+		excerpt := trimExcerpt(diag, 240)
+		now := r.cfg.NowFunc().UTC()
+		r.circuitMu.Lock()
+		r.trippedUntil = now.Add(r.rateLimitCooldown)
+		r.trippedReason = excerpt
+		r.circuitMu.Unlock()
+		return fmt.Errorf("%w (%s): %s", ErrCLIRateLimited, r.cfg.ID, excerpt)
+	}
+	return nil
 }
 
 // RenderTaskBrief composes a clean markdown task specification for headless CLIs
@@ -374,9 +585,15 @@ type cliJSONEnvelope struct {
 	Answer     string          `json:"answer"`
 	Message    json.RawMessage `json:"message"`
 	Model      string          `json:"model"`
-	IsError    bool            `json:"is_error"`
-	Subtype    string          `json:"subtype"`
-	StopReason string          `json:"stopReason"`
+	ModelID    string          `json:"model_id"`
+	AgentModel string          `json:"agent_model"`
+	Metadata   struct {
+		Model   string `json:"model"`
+		ModelID string `json:"model_id"`
+	} `json:"metadata"`
+	IsError    bool   `json:"is_error"`
+	Subtype    string `json:"subtype"`
+	StopReason string `json:"stopReason"`
 	Usage      struct {
 		InputTokens              int `json:"input_tokens"`
 		OutputTokens             int `json:"output_tokens"`
@@ -409,13 +626,22 @@ func ParseCLIOutput(format, rawOut, promptSent string, coldStartToks int, defaul
 }
 
 func parseCLIOutputWithStatus(format, rawOut, promptSent string, coldStartToks int, defaultModel string) (text string, model string, usage TokenUsage, isErr bool) {
+	text, model, _, usage, isErr = parseCLIOutputDetailed(format, rawOut, promptSent, coldStartToks, defaultModel)
+	return text, model, usage, isErr
+}
+
+func parseCLIOutputDetailed(format, rawOut, promptSent string, coldStartToks int, defaultModel string) (text string, model string, downstreamModel string, usage TokenUsage, isErr bool) {
 	trimmed := strings.TrimSpace(rawOut)
 	model = defaultModel
 	normFmt := strings.ToLower(strings.TrimSpace(format))
 
 	if normFmt == "codex_jsonl" || normFmt == "codex_json" || looksLikeCodexJSONL(trimmed) {
 		if cText, cModel, cUsage, cIsErr, ok := parseCodexJSONLStream(trimmed, promptSent, coldStartToks, defaultModel); ok {
-			return cText, cModel, cUsage, cIsErr
+			ds := ""
+			if cModel != "" && cModel != defaultModel {
+				ds = cModel
+			}
+			return cText, cModel, ds, cUsage, cIsErr
 		}
 	}
 
@@ -425,8 +651,10 @@ func parseCLIOutputWithStatus(format, rawOut, promptSent string, coldStartToks i
 			if err := json.Unmarshal([]byte(jsonPayload), &env); err == nil {
 				isErr = env.IsError || strings.EqualFold(strings.TrimSpace(env.Subtype), "error") || strings.EqualFold(strings.TrimSpace(env.StopReason), "cancelled")
 				text = strings.TrimSpace(firstNonEmptyStr(env.Result, env.Text, env.Response, env.Output, env.Content, env.Answer, extractRawMessageString(env.Message)))
-				if strings.TrimSpace(env.Model) != "" {
-					model = strings.TrimSpace(env.Model)
+				observed := strings.TrimSpace(firstNonEmptyStr(env.Model, env.ModelID, env.AgentModel, env.Metadata.Model, env.Metadata.ModelID))
+				if observed != "" {
+					model = observed
+					downstreamModel = observed
 				} else if len(env.ModelUsage) > 0 {
 					keys := make([]string, 0, len(env.ModelUsage))
 					for k := range env.ModelUsage {
@@ -434,6 +662,7 @@ func parseCLIOutputWithStatus(format, rawOut, promptSent string, coldStartToks i
 					}
 					sort.Strings(keys)
 					model = keys[0]
+					downstreamModel = keys[0]
 				}
 
 				inUncached := firstPositive(env.Usage.InputTokens, env.Usage.InputTokensCamel)
@@ -442,17 +671,13 @@ func parseCLIOutputWithStatus(format, rawOut, promptSent string, coldStartToks i
 				outToks := firstPositive(env.Usage.OutputTokens, env.Usage.OutputTokensCamel, env.Usage.CompletionTokens)
 				reasonToks := firstPositive(env.Usage.ReasoningTokens, env.Usage.ReasoningTokensCamel)
 
-				// Anthropic / Cursor JSON report uncached input_tokens separately from
-				// cache_read_input_tokens and cache_creation_input_tokens (empirically
-				// verified: input_tokens + cache_read_input_tokens + output_tokens == total_tokens).
-				// OpenAI-style payloads report prompt_tokens inclusive of cached tokens.
 				promptToks := env.Usage.PromptTokens
 				if promptToks == 0 {
 					promptToks = inUncached + cacheRead + cacheWrite
 				}
 
 				if promptToks > 0 || outToks > 0 {
-					return text, model, TokenUsage{
+					return text, model, downstreamModel, TokenUsage{
 						PromptTokens:    promptToks,
 						OutputTokens:    outToks,
 						CachedTokens:    cacheRead,
@@ -462,13 +687,13 @@ func parseCLIOutputWithStatus(format, rawOut, promptSent string, coldStartToks i
 				}
 				if text != "" || isErr {
 					est := estimateTokens(promptSent, text, coldStartToks)
-					return text, model, est, isErr
+					return text, model, downstreamModel, est, isErr
 				}
 			}
 		}
 	}
 
-	return trimmed, model, estimateTokens(promptSent, trimmed, coldStartToks), false
+	return trimmed, model, "", estimateTokens(promptSent, trimmed, coldStartToks), false
 }
 
 func estimateTokens(promptSent, outputText string, coldStartToks int) TokenUsage {

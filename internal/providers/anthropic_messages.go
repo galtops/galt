@@ -24,16 +24,21 @@ const (
 // AnthropicMessagesConfig configures a native commercial Anthropic Messages API
 // (/v1/messages) TurnCompleter client.
 type AnthropicMessagesConfig struct {
-	ID           string
-	Kind         provenance.ProviderKind
-	TOSClass     provenance.TOSClass
-	Enabled      bool
-	BaseURL      string
-	APIKey       string
-	APIKeyEnv    string
-	DefaultModel string
-	Headers      map[string]string
-	HTTPClient   *http.Client
+	ID                 string
+	Kind               provenance.ProviderKind
+	TOSClass           provenance.TOSClass
+	BillingTier        string
+	PrivacyTier        provenance.BillingPrivacyTier
+	CommercialMode     bool
+	RequirePaidBilling bool
+	RequireZDR         bool
+	Enabled            bool
+	BaseURL            string
+	APIKey             string
+	APIKeyEnv          string
+	DefaultModel       string
+	Headers            map[string]string
+	HTTPClient         *http.Client
 }
 
 // AnthropicMessagesClient implements TurnCompleter, ModelLister, ContextDetector,
@@ -165,6 +170,10 @@ func (c *AnthropicMessagesClient) CompleteTurn(ctx context.Context, req TurnRequ
 	if !c.cfg.Enabled {
 		return TurnResponse{}, fmt.Errorf("%w: %s", ErrProviderDisabled, c.cfg.ID)
 	}
+	if strings.EqualFold(strings.TrimSpace(c.cfg.BillingTier), "unpaid_consumer") &&
+		(c.cfg.CommercialMode || c.cfg.RequirePaidBilling || c.cfg.RequireZDR || c.cfg.PrivacyTier == provenance.PrivacyPaidZDR) {
+		return TurnResponse{}, fmt.Errorf("anthropic_messages (%s): %w", c.cfg.ID, ErrUnpaidAPITierBlocked)
+	}
 	payload, model, err := c.buildWirePayload(req, true)
 	if err != nil {
 		return TurnResponse{}, err
@@ -240,12 +249,26 @@ func (c *AnthropicMessagesClient) CompleteTurn(ctx context.Context, req TurnRequ
 	}
 
 	totalPrompt := wire.Usage.InputTokens + wire.Usage.CacheCreationInputTokens + wire.Usage.CacheReadInputTokens
+	effPrivacy := c.cfg.PrivacyTier
+	if strings.EqualFold(strings.TrimSpace(c.cfg.BillingTier), "unpaid_consumer") {
+		effPrivacy = provenance.PrivacyUnpaidConsumer
+	} else if effPrivacy == "" {
+		if c.cfg.RequireZDR {
+			effPrivacy = provenance.PrivacyPaidZDR
+		} else {
+			effPrivacy = provenance.PrivacyPaidStandard
+		}
+	}
 	return TurnResponse{
-		Text:             strings.TrimSpace(strings.Join(textParts, "\n")),
-		ReasoningContent: strings.TrimSpace(strings.Join(thinkingParts, "\n\n")),
-		ToolCalls:        toolCalls,
-		FinishReason:     normalizeAnthropicStopReason(wire.StopReason),
-		Model:            resolvedModel,
+		Text:               strings.TrimSpace(strings.Join(textParts, "\n")),
+		ReasoningContent:   strings.TrimSpace(strings.Join(thinkingParts, "\n\n")),
+		ToolCalls:          toolCalls,
+		FinishReason:       normalizeAnthropicStopReason(wire.StopReason),
+		Model:              resolvedModel,
+		RequestedModel:     model,
+		ServedModelVersion: resolvedModel,
+		OriginClass:        provenance.OriginPaidAPIFirstParty,
+		BillingPrivacyTier: effPrivacy,
 		Usage: TokenUsage{
 			PromptTokens:        totalPrompt,
 			OutputTokens:        wire.Usage.OutputTokens,
@@ -516,13 +539,17 @@ func (c *AnthropicMessagesClient) buildWirePayload(req TurnRequest, includeMaxTo
 		}}, wireMsgs...)
 	}
 
+	useEphemeralCache := !c.cfg.RequireZDR && c.cfg.PrivacyTier != provenance.PrivacyPaidZDR
 	var sysBlocks []anthropicSystemBlock
 	if joined := strings.TrimSpace(strings.Join(sysParts, "\n\n")); joined != "" {
-		sysBlocks = append(sysBlocks, anthropicSystemBlock{
-			Type:         "text",
-			Text:         joined,
-			CacheControl: &anthropicCacheControl{Type: "ephemeral"},
-		})
+		blk := anthropicSystemBlock{
+			Type: "text",
+			Text: joined,
+		}
+		if useEphemeralCache {
+			blk.CacheControl = &anthropicCacheControl{Type: "ephemeral"}
+		}
+		sysBlocks = append(sysBlocks, blk)
 	}
 	if req.ResponseFormat != nil {
 		switch strings.ToLower(strings.TrimSpace(req.ResponseFormat.Type)) {
@@ -572,7 +599,9 @@ func (c *AnthropicMessagesClient) buildWirePayload(req TurnRequest, includeMaxTo
 				InputSchema: schemaBytes,
 			}
 		}
-		tools[len(tools)-1].CacheControl = &anthropicCacheControl{Type: "ephemeral"}
+		if useEphemeralCache {
+			tools[len(tools)-1].CacheControl = &anthropicCacheControl{Type: "ephemeral"}
+		}
 	} else {
 		toolChoice = nil
 	}

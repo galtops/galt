@@ -50,6 +50,9 @@ type ProviderCapabilities struct {
 type ResolvedCapabilities struct {
 	Backend         string                   `json:"backend"`
 	CommercialTier  string                   `json:"commercial_tier"`
+	OriginClass     string                   `json:"origin_class,omitempty"`
+	PrivacyTier     string                   `json:"privacy_tier,omitempty"`
+	RetentionCaveat string                   `json:"retention_caveat,omitempty"`
 	MaxConcurrency  int                      `json:"max_concurrency,omitempty"`
 	SeatPolicy      string                   `json:"seat_policy,omitempty"`
 	Compliance      *CLIComplianceDescriptor `json:"compliance,omitempty"`
@@ -214,6 +217,9 @@ func (p ProviderSpec) ResolvedCapabilities() ResolvedCapabilities {
 	rc := ResolvedCapabilities{
 		Backend:         backend,
 		CommercialTier:  p.CommercialTier(),
+		OriginClass:     string(p.EffectiveOriginClass()),
+		PrivacyTier:     string(p.EffectiveBillingPrivacyTier(p.DefaultModel)),
+		RetentionCaveat: describeProviderRetentionCaveat(p),
 		ChatCompletions: !isCLI && p.EffectiveAPIFormat() != APIFormatCursorCloudAgents,
 		ToolCalling:     !isCLI && p.EffectiveAPIFormat() != APIFormatCursorCloudAgents,
 		Embeddings:      strings.TrimSpace(p.EmbedModel) != "",
@@ -299,6 +305,27 @@ func (p ProviderSpec) ResolvedCapabilitiesWithPolicy(commercialMode bool, cliAll
 		rc.SeatPolicy = "tier3_metered_api(CI/daemon/fan-out_ready)"
 	}
 	return rc
+}
+
+func describeProviderRetentionCaveat(p ProviderSpec) string {
+	switch p.EffectiveAPIFormat() {
+	case APIFormatGoogleGemini:
+		return "Gemini Paid Services require an active Cloud Billing account (unpaid AI Studio tier outside EEA/UK/CH permits model training and human review); Managed Agents / Live API do not support ZDR."
+	case APIFormatAnthropicMessages:
+		return "Anthropic commercial API does not train on customer prompts by default, but Covered Models retain data up to 30 days even under ZDR addenda."
+	case APIFormatCursorCloudAgents:
+		return "Stateful remote VM repository agent (POST /v0/agents + GET /v0/agents/{id}/conversation); not compatible with strict zero-data-retention (ZDR)."
+	}
+	if p.IsOpenRouterEndpoint() {
+		if p.OpenRouterTrainingLane {
+			return "Opt-in OpenRouter open-weight lane (requires ALLOW_OPENROUTER_TRAINING=true + enforce_distillable_text=true, data_collection=deny, zdr=true, allow_fallbacks=false + pinned SPDX model)."
+		}
+		return "OpenRouter multi-provider aggregator (defaults data_collection=deny on non-free routes; closed/unpinned routes locked to training_eligible=false)."
+	}
+	if p.IsAgyCLI() {
+		return "Consumer/Workspace Antigravity subagent CLI (single-user workspace subagent only; 1-seat lock + 403 fail-stop; training_eligible=false)."
+	}
+	return ""
 }
 
 func applyBoolOverride(dst *bool, override *bool) {

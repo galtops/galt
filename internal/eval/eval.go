@@ -849,6 +849,102 @@ func (e *Evaluator) retrieveCaseRecipeHints(
 	return hints, nil
 }
 
+// ValidateTrainingPromotionTarget ensures that the provider and model selected
+// to grade/gate a LoRA adapter promotion (`galt cartridge train --promote`) are
+// strictly training-judge-eligible (local permissive open-weight or an explicitly
+// license-cleared OpenRouter open-weight training lane). Paid closed APIs,
+// non-cleared OpenRouter routes, and CLI subagents are unconditionally blocked
+// at the LoRA promotion gate while remaining available for standalone `galt eval`.
+func (e *Evaluator) ValidateTrainingPromotionTarget(
+	ctx context.Context,
+	cart *cartridge.Cartridge,
+	providerID string,
+	modelOverride string,
+) error {
+	if e == nil {
+		return errors.New("eval: evaluator is nil")
+	}
+	comp, resolvedProvID, resolvedModel, err := e.resolveCompleterAndModel(ctx, cart, RunOptions{
+		Cartridge:  cart,
+		ProviderID: providerID,
+		Model:      modelOverride,
+	})
+	if err != nil {
+		return err
+	}
+	var origin provenance.OriginClass
+	var privacy provenance.BillingPrivacyTier
+	var tos provenance.TOSClass
+	var orTrainingLane bool
+	if e.reg != nil {
+		if spec, hasSpec := e.reg.Spec(resolvedProvID); hasSpec {
+			origin = spec.EffectiveOriginClass()
+			privacy = spec.EffectiveBillingPrivacyTier(resolvedModel)
+			tos = spec.TOSClass
+			orTrainingLane = spec.OpenRouterTrainingLane
+		}
+	}
+	if e.st != nil {
+		if rec, gErr := e.st.GetProvider(ctx, resolvedProvID); gErr == nil {
+			if tos == "" {
+				tos = rec.TOSClass
+			}
+			if origin == "" {
+				if rec.Kind == provenance.KindLocal {
+					origin = provenance.OriginLocalOllama
+					privacy = provenance.PrivacyLocal
+				} else {
+					origin = provenance.OriginPaidAPIFirstParty
+					privacy = provenance.PrivacyPaidStandard
+				}
+			}
+		}
+	}
+	if origin == "" {
+		if comp != nil && comp.Kind() == provenance.KindLocal {
+			origin = provenance.OriginLocalOllama
+			privacy = provenance.PrivacyLocal
+			if tos == "" {
+				tos = provenance.TOSOpenPermissive
+			}
+		} else {
+			origin = provenance.OriginPaidAPIFirstParty
+			privacy = provenance.PrivacyPaidStandard
+			if tos == "" {
+				tos = provenance.TOSProprietary
+			}
+		}
+	}
+	var pol provenance.Policy
+	if e.st != nil {
+		pol = e.st.LicensePolicy()
+	}
+	if origin == provenance.OriginOpenRouterOpenWeight && !pol.AllowOpenRouterTrainingEnabled() {
+		return fmt.Errorf("eval: OpenRouter training/promotion evaluator %q blocked by ALLOW_OPENROUTER_TRAINING=false", resolvedProvID)
+	}
+	dec, evalErr := provenance.Evaluate(provenance.Input{
+		ProviderTOS:                tos,
+		OriginClass:                origin,
+		BillingPrivacyTier:         privacy,
+		ModelName:                  resolvedModel,
+		ServedModelVersion:         resolvedModel,
+		VerifyStatus:               provenance.VerifyPassed,
+		RequestedTrainable:         true,
+		OpenRouterTrainingVerified: orTrainingLane && origin == provenance.OriginOpenRouterOpenWeight,
+		LicensePolicy:              pol,
+	})
+	if evalErr != nil {
+		return evalErr
+	}
+	if !dec.TrainingJudgeEligible || dec.ProprietaryLineage || origin.IsUnconditionallyNonTrainable() {
+		return fmt.Errorf(
+			"eval: provider %q (model=%q origin=%q license=%q) is not eligible to gate LoRA training promotion",
+			resolvedProvID, resolvedModel, dec.OriginClass, dec.SourceLicense,
+		)
+	}
+	return nil
+}
+
 func (e *Evaluator) resolveCompleterAndModel(
 	ctx context.Context,
 	cart *cartridge.Cartridge,

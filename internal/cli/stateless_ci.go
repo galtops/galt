@@ -98,10 +98,13 @@ func (a *App) openStatelessCIRuntime(ctx context.Context, g globalOpts) (*runtim
 	}
 
 	reg, err := providers.NewRegistry(fileCfg, providers.RegistryOptions{
-		DotEnv:               dotEnv,
-		CommercialMode:       polCfg.CommercialModeEnabled(),
-		AllowUserCLIDelegate: false, // Hard-disabled in stateless CI
-		StoreRecords:         recMap,
+		DotEnv:                dotEnv,
+		CommercialMode:        polCfg.CommercialModeEnabled(),
+		AllowUserCLIDelegate:  false, // Hard-disabled in stateless CI
+		RequirePaidAPIBilling: polCfg.RequirePaidAPIBilling,
+		RequireZDR:            polCfg.RequireZDR,
+		ProvenancePolicy:      polCfg.Provenance,
+		StoreRecords:          recMap,
 		Now:                  a.now(),
 		NowFunc:              a.now,
 		SpendState: func(c context.Context, provID string) (providers.MeteredSpendState, error) {

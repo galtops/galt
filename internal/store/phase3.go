@@ -506,9 +506,9 @@ func (s *SQLite) SupersedeRecipeFromCritic(ctx context.Context, req CriticSupers
 		return Recipe{}, CriticRunRecord{}, fmt.Errorf("store: review_queue %q is already %q", req.ReviewID, revStatus)
 	}
 
-	// 3. Load teacher provider ToS class.
-	var teacherTOSStr string
-	if err := tx.QueryRowContext(ctx, `SELECT tos_class FROM providers WHERE id = ? AND kind <> 'system'`, req.TeacherProvider).Scan(&teacherTOSStr); err != nil {
+	// 3. Load teacher provider Kind and ToS class.
+	var teacherKindStr, teacherTOSStr string
+	if err := tx.QueryRowContext(ctx, `SELECT kind, tos_class FROM providers WHERE id = ? AND kind <> 'system'`, req.TeacherProvider).Scan(&teacherKindStr, &teacherTOSStr); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Recipe{}, CriticRunRecord{}, fmt.Errorf("%w: teacher provider %q", ErrNotFound, req.TeacherProvider)
 		}
@@ -518,15 +518,16 @@ func (s *SQLite) SupersedeRecipeFromCritic(ctx context.Context, req CriticSupers
 
 	// 4. Also inspect SQLite's own failed executions linked to old_recipe_id so
 	// caller omissions of TaintedByFailureTraces can never launder taint!
-	var dbFailureTaint, dbCommercialFailureTaint int
+	var dbFailureTaint, dbCommercialFailureTaint, dbJudgeFailureTaint int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT
 			COALESCE(MAX(CASE WHEN e.proprietary_lineage = 1 OR e.tos_class = 'proprietary' THEN 1 ELSE 0 END), 0),
-			COALESCE(MAX(CASE WHEN e.source_license = 'GaltOps-Commercial' OR e.commercial_cartridge_ref <> '' THEN 1 ELSE 0 END), 0)
+			COALESCE(MAX(CASE WHEN e.source_license = 'GaltOps-Commercial' OR e.commercial_cartridge_ref <> '' THEN 1 ELSE 0 END), 0),
+			COALESCE(MAX(CASE WHEN e.judge_tainted = 1 THEN 1 ELSE 0 END), 0)
 		FROM executions e
 		JOIN execution_recipes er ON er.execution_id = e.id
 		WHERE er.recipe_id = ? AND e.verify_status = 'failed'
-	`, req.OldRecipeID).Scan(&dbFailureTaint, &dbCommercialFailureTaint); err != nil {
+	`, req.OldRecipeID).Scan(&dbFailureTaint, &dbCommercialFailureTaint, &dbJudgeFailureTaint); err != nil {
 		return Recipe{}, CriticRunRecord{}, fmt.Errorf("inspect failure taint for recipe %q: %w", req.OldRecipeID, err)
 	}
 
@@ -536,18 +537,29 @@ func (s *SQLite) SupersedeRecipeFromCritic(ctx context.Context, req CriticSupers
 		oldRec.TOSClass == provenance.TOSProprietary ||
 		teacherTOS == provenance.TOSProprietary
 
+	judgeTainted := dbJudgeFailureTaint == 1 || oldRec.JudgeTainted
+
 	commercialTainted := dbCommercialFailureTaint == 1 ||
 		oldRec.SourceLicense == provenance.LicenseGaltOpsCommercial ||
 		strings.TrimSpace(oldRec.CommercialCartridgeRef) != ""
 
+	effOrigin, effPrivacy := resolveStoreOriginAndPrivacy(
+		req.TeacherProvider, provenance.ProviderKind(teacherKindStr), teacherTOS,
+		req.TeacherModel, "", "", false,
+	)
+
 	dec, err := provenance.Evaluate(provenance.Input{
 		ProviderTOS:        teacherTOS,
+		OriginClass:        effOrigin,
+		BillingPrivacyTier: effPrivacy,
 		ModelName:          req.TeacherModel,
+		ServedModelVersion: req.TeacherModel,
 		DeclaredLicense:    oldRec.SourceLicense,
 		VerifyStatus:       provenance.VerifyPassed,
-		RequestedTrainable: !tainted && !commercialTainted,
+		RequestedTrainable: !tainted && !commercialTainted && !judgeTainted,
 		ProprietaryTainted: tainted,
 		CommercialTainted:  commercialTainted,
+		JudgeTainted:       judgeTainted,
 		LicensePolicy:      s.LicensePolicy(),
 	})
 	if err != nil {
@@ -584,18 +596,24 @@ func (s *SQLite) SupersedeRecipeFromCritic(ctx context.Context, req CriticSupers
 	err = tx.QueryRowContext(ctx, `
 		INSERT INTO recipes (
 			id, sig_hash, title, intent, capability_tag, lang_stack, solution_pattern,
-			origin_provider, origin_model, tos_class, proprietary_lineage,
+			origin_provider, origin_model, origin_execution_id,
+			origin_class, billing_privacy_tier, requested_model, served_model_version, license_ref,
+			tos_class, proprietary_lineage, judge_tainted,
 			verify_status, verified_pass, source_license, trainable,
+			training_eligible, training_judge_eligible,
 			commercial_cartridge_ref, commercial_bundle_serial,
 			version, superseded_by, status,
 			use_count, pass_count, fail_count, flagged_fail_baseline, avg_adapt_tokens,
 			last_verified_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', 0, 1, 0, 0, 0.0, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', 0, 1, 0, 0, 0.0, ?, ?, ?)
 		RETURNING rowid_seq
 	`,
 		newRecID, newSig, newTitle, newIntent, oldRec.CapabilityTag, oldRec.LangStack, req.NewSolutionPattern,
-		req.TeacherProvider, req.TeacherModel, string(dec.TOSClass), boolToInt(dec.ProprietaryLineage),
+		req.TeacherProvider, req.TeacherModel,
+		string(dec.OriginClass), string(dec.BillingPrivacyTier), req.TeacherModel, req.TeacherModel, dec.LicenseRef,
+		string(dec.TOSClass), boolToInt(dec.ProprietaryLineage), boolToInt(dec.JudgeTainted),
 		string(dec.VerifyStatus), boolToInt(dec.VerifiedPass), dec.SourceLicense, boolToInt(dec.Trainable),
+		boolToInt(dec.TrainingEligible), boolToInt(dec.TrainingJudgeEligible),
 		oldRec.CommercialCartridgeRef, oldRec.CommercialBundleSerial,
 		nextVer, nowStr, nowStr, nowStr,
 	).Scan(&newRowSeq)
@@ -733,19 +751,24 @@ func (s *SQLite) ListCleanRoomTrainingExecutions(ctx context.Context, capability
 	rows, err := s.reader.QueryContext(ctx, `
 		SELECT
 			id, parent_execution_id, project_name, task_tier, capability_tag,
-			provider_id, model_name, recipe_id,
+			provider_id, model_name, requested_model, served_model_version, recipe_id,
 			prompt_tokens, output_tokens, cached_tokens, est_cost_usd,
-			tos_class, proprietary_lineage, verify_status, verified_pass,
-			source_license, trainable,
+			origin_class, billing_privacy_tier, license_ref,
+			tos_class, proprietary_lineage, judge_tainted, verify_status, verified_pass,
+			source_license, trainable, training_eligible, training_judge_eligible,
 			commercial_cartridge_ref, commercial_bundle_serial,
 			latency_ms, prompt_text, output_text, failure_excerpt, created_at
 		FROM executions
 		WHERE trainable = 1
+		  AND training_eligible = 1
+		  AND judge_tainted = 0
 		  AND verified_pass = 1
 		  AND verify_status = 'passed'
 		  AND proprietary_lineage = 0
 		  AND commercial_cartridge_ref = ''
 		  AND tos_class IN ('open_permissive', 'user_local')
+		  AND origin_class IN ('local_ollama', 'openrouter_openweight', 'user_authored', 'cartridge_seed')
+		  AND billing_privacy_tier IN ('local', 'paid_zdr')
 		  AND source_license IN ('Apache-2.0', 'MIT', 'CC0-1.0', 'User-Authored')
 		  AND (? = '' OR capability_tag = ?)
 		ORDER BY created_at ASC, id ASC
@@ -760,14 +783,15 @@ func (s *SQLite) ListCleanRoomTrainingExecutions(ctx context.Context, capability
 	for rows.Next() {
 		var e ExecutionRecord
 		var parentNull, recNull sql.NullString
-		var tosStr, verStatusStr, createdStr string
-		var lineageInt, verPassInt, trainInt int
+		var originStr, privacyStr, tosStr, verStatusStr, createdStr string
+		var lineageInt, judgeTaintInt, verPassInt, trainInt, trainEligInt, judgeEligInt int
 		if err := rows.Scan(
 			&e.ID, &parentNull, &e.ProjectName, &e.TaskTier, &e.CapabilityTag,
-			&e.ProviderID, &e.ModelName, &recNull,
+			&e.ProviderID, &e.ModelName, &e.RequestedModel, &e.ServedModelVersion, &recNull,
 			&e.PromptTokens, &e.OutputTokens, &e.CachedTokens, &e.EstCostUSD,
-			&tosStr, &lineageInt, &verStatusStr, &verPassInt,
-			&e.SourceLicense, &trainInt,
+			&originStr, &privacyStr, &e.LicenseRef,
+			&tosStr, &lineageInt, &judgeTaintInt, &verStatusStr, &verPassInt,
+			&e.SourceLicense, &trainInt, &trainEligInt, &judgeEligInt,
 			&e.CommercialCartridgeRef, &e.CommercialBundleSerial,
 			&e.LatencyMS, &e.PromptText, &e.OutputText, &e.FailureExcerpt, &createdStr,
 		); err != nil {
@@ -775,11 +799,16 @@ func (s *SQLite) ListCleanRoomTrainingExecutions(ctx context.Context, capability
 		}
 		e.ParentExecutionID = parentNull.String
 		e.RecipeID = recNull.String
+		e.OriginClass = provenance.OriginClass(originStr)
+		e.BillingPrivacyTier = provenance.BillingPrivacyTier(privacyStr)
 		e.TOSClass = provenance.TOSClass(tosStr)
 		e.ProprietaryLineage = lineageInt == 1
+		e.JudgeTainted = judgeTaintInt == 1
 		e.VerifyStatus = provenance.VerifyStatus(verStatusStr)
 		e.VerifiedPass = verPassInt == 1
 		e.Trainable = trainInt == 1
+		e.TrainingEligible = trainEligInt == 1
+		e.TrainingJudgeEligible = judgeEligInt == 1
 		e.CreatedAt, _ = time.Parse(timeFormatUTC, createdStr)
 		out = append(out, e)
 	}
@@ -797,11 +826,15 @@ func (s *SQLite) ListCleanRoomTrainingRecipes(ctx context.Context, capabilityTag
 		FROM recipes
 		WHERE status = 'active'
 		  AND trainable = 1
+		  AND training_eligible = 1
+		  AND judge_tainted = 0
 		  AND verified_pass = 1
 		  AND verify_status = 'passed'
 		  AND proprietary_lineage = 0
 		  AND commercial_cartridge_ref = ''
 		  AND tos_class IN ('open_permissive', 'user_local')
+		  AND origin_class IN ('local_ollama', 'openrouter_openweight', 'user_authored', 'cartridge_seed')
+		  AND billing_privacy_tier IN ('local', 'paid_zdr')
 		  AND source_license IN ('Apache-2.0', 'MIT', 'CC0-1.0', 'User-Authored')
 		  AND (? = '' OR capability_tag = ?)
 		ORDER BY created_at ASC, id ASC
@@ -846,17 +879,24 @@ func (s *SQLite) ListCleanRoomDPOPairs(ctx context.Context, capabilityTag string
 		FROM executions chosen
 		JOIN executions rejected ON chosen.parent_execution_id = rejected.id
 		WHERE chosen.trainable = 1
+		  AND chosen.training_eligible = 1
+		  AND chosen.judge_tainted = 0
 		  AND chosen.verified_pass = 1
 		  AND chosen.verify_status = 'passed'
 		  AND chosen.proprietary_lineage = 0
 		  AND chosen.commercial_cartridge_ref = ''
 		  AND chosen.tos_class IN ('open_permissive', 'user_local')
+		  AND chosen.origin_class IN ('local_ollama', 'openrouter_openweight', 'user_authored', 'cartridge_seed')
+		  AND chosen.billing_privacy_tier IN ('local', 'paid_zdr')
 		  AND chosen.source_license IN ('Apache-2.0', 'MIT', 'CC0-1.0', 'User-Authored')
 		  AND TRIM(chosen.output_text) <> ''
 		  AND rejected.verify_status = 'failed'
 		  AND rejected.proprietary_lineage = 0
+		  AND rejected.judge_tainted = 0
 		  AND rejected.commercial_cartridge_ref = ''
 		  AND rejected.tos_class IN ('open_permissive', 'user_local')
+		  AND rejected.origin_class IN ('local_ollama', 'openrouter_openweight', 'user_authored', 'cartridge_seed')
+		  AND rejected.billing_privacy_tier IN ('local', 'paid_zdr')
 		  AND rejected.source_license IN ('Apache-2.0', 'MIT', 'CC0-1.0', 'User-Authored')
 		  AND TRIM(rejected.output_text) <> ''
 		  AND chosen.output_text <> rejected.output_text

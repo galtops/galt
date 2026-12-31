@@ -41,25 +41,31 @@ func IsDefaultDualGPUModel(model string) bool {
 	return ok
 }
 
-// OpenAICompatConfig configures an OpenAI-compatible /v1 client for Ollama or InsightForge.
+// OpenAICompatConfig configures an OpenAI-compatible /v1 client for Ollama, OpenRouter, OpenAI, or GaltForge.
 type OpenAICompatConfig struct {
-	ID              string
-	Backend         string
-	Kind            provenance.ProviderKind
-	TOSClass        provenance.TOSClass
-	Enabled         bool
-	BaseURL         string
-	APIKey          string
-	APIKeyEnv       string
-	ImagesAPIKey    string
-	ImagesAPIKeyEnv string
-	DefaultModel    string
-	EmbedModel      string
-	DualGPUModels   []string
-	RawPrefixHeader string
-	AutoLeaseHeader string
-	Headers         map[string]string
-	HTTPClient      *http.Client
+	ID                     string
+	Backend                string
+	Kind                   provenance.ProviderKind
+	TOSClass               provenance.TOSClass
+	OriginClass            provenance.OriginClass
+	PrivacyTier            provenance.BillingPrivacyTier
+	RequireZDR             bool
+	OpenRouterTrainingLane bool
+	OpenRouterPrefs        *OpenRouterProviderPrefs
+	ProvenancePolicy       provenance.Policy
+	Enabled                bool
+	BaseURL                string
+	APIKey                 string
+	APIKeyEnv              string
+	ImagesAPIKey           string
+	ImagesAPIKeyEnv        string
+	DefaultModel           string
+	EmbedModel             string
+	DualGPUModels          []string
+	RawPrefixHeader        string
+	AutoLeaseHeader        string
+	Headers                map[string]string
+	HTTPClient             *http.Client
 }
 
 // OpenAICompatClient implements TurnCompleter, Embedder, and the Phase 2 AdapterLoader seam.
@@ -122,17 +128,13 @@ func (c *OpenAICompatClient) TOSClass() provenance.TOSClass { return c.cfg.TOSCl
 func (c *OpenAICompatClient) DefaultModel() string          { return c.cfg.DefaultModel }
 func (c *OpenAICompatClient) EmbedModel() string            { return c.cfg.EmbedModel }
 
-type openRouterProviderPrefs struct {
-	RequireParameters bool `json:"require_parameters,omitempty"`
-}
-
 type chatCompletionPayload struct {
 	Model               string                   `json:"model"`
 	Messages            []Message                `json:"messages"`
 	Tools               []ToolDef                `json:"tools,omitempty"`
 	ToolChoice          any                      `json:"tool_choice,omitempty"`
 	ResponseFormat      *ResponseFormat          `json:"response_format,omitempty"`
-	Provider            *openRouterProviderPrefs `json:"provider,omitempty"`
+	Provider            *OpenRouterProviderPrefs `json:"provider,omitempty"`
 	Temperature         *float64                 `json:"temperature,omitempty"`
 	MaxTokens           int                      `json:"max_tokens,omitempty"`
 	MaxCompletionTokens int                      `json:"max_completion_tokens,omitempty"`
@@ -140,8 +142,10 @@ type chatCompletionPayload struct {
 }
 
 type chatCompletionWireResp struct {
-	ID      string `json:"id"`
-	Model   string `json:"model"`
+	ID                string `json:"id"`
+	Model             string `json:"model"`
+	Provider          string `json:"provider,omitempty"`
+	SystemFingerprint string `json:"system_fingerprint,omitempty"`
 	Choices []struct {
 		Index        int    `json:"index"`
 		FinishReason string `json:"finish_reason"`
@@ -189,11 +193,9 @@ func (c *OpenAICompatClient) CompleteTurn(ctx context.Context, req TurnRequest) 
 	if len(req.Tools) > 0 && toolChoice == nil {
 		toolChoice = "auto"
 	}
-	var orPrefs *openRouterProviderPrefs
-	if (len(req.Tools) > 0 || req.ResponseFormat != nil) && strings.Contains(strings.ToLower(c.baseURL), "openrouter.ai") {
-		// Prevent OpenRouter's multi-provider load balancer from routing tool or
-		// structured-JSON turns to sub-providers that silently strip `tools`.
-		orPrefs = &openRouterProviderPrefs{RequireParameters: true}
+	orPrefs, orTrainingVerified, err := c.buildAndValidateOpenRouterPrefs(model, len(req.Tools) > 0 || req.ResponseFormat != nil)
+	if err != nil {
+		return TurnResponse{}, err
 	}
 
 	maxTokens := req.MaxTokens
@@ -267,6 +269,15 @@ func (c *OpenAICompatClient) CompleteTurn(ctx context.Context, req TurnRequest) 
 		resolvedModel = model
 	}
 
+	// Post-flight fail-closed check on the OpenRouter open-weight training lane:
+	// verify the actual served model ID returned by OpenRouter still matches the
+	// exact-pinned permissive SPDX allowlist (never trust best-effort routing alone).
+	if c.cfg.OpenRouterTrainingLane {
+		if _, _, ok := provenance.ClassifyPinnedOpenRouterTrainingModel(resolvedModel, c.cfg.ProvenancePolicy); !ok {
+			return TurnResponse{}, fmt.Errorf("%w: upstream served %q (requested %q)", ErrOpenRouterModelNotLicenseCleared, resolvedModel, model)
+		}
+	}
+
 	var reportedCost float64
 	hasReportedCost := false
 	if wire.Usage.Cost != nil && !math.IsNaN(*wire.Usage.Cost) && !math.IsInf(*wire.Usage.Cost, 0) && *wire.Usage.Cost >= 0 {
@@ -274,12 +285,24 @@ func (c *OpenAICompatClient) CompleteTurn(ctx context.Context, req TurnRequest) 
 		hasReportedCost = true
 	}
 
+	servedVer := resolvedModel
+	if fp := strings.TrimSpace(wire.SystemFingerprint); fp != "" && !strings.Contains(servedVer, "@") {
+		servedVer = servedVer + "@" + fp
+	}
+	effOrigin, effPrivacy := c.resolveResponseProvenance(model, orPrefs, orTrainingVerified)
+
 	return TurnResponse{
-		Text:             strings.TrimSpace(content),
-		ReasoningContent: strings.TrimSpace(reasoning),
-		ToolCalls:        wire.Choices[0].Message.ToolCalls,
-		FinishReason:     strings.TrimSpace(wire.Choices[0].FinishReason),
-		Model:            resolvedModel,
+		Text:                       strings.TrimSpace(content),
+		ReasoningContent:           strings.TrimSpace(reasoning),
+		ToolCalls:                  wire.Choices[0].Message.ToolCalls,
+		FinishReason:               strings.TrimSpace(wire.Choices[0].FinishReason),
+		Model:                      resolvedModel,
+		RequestedModel:             model,
+		ServedModelVersion:         servedVer,
+		ServedProvider:             strings.TrimSpace(wire.Provider),
+		OriginClass:                effOrigin,
+		BillingPrivacyTier:         effPrivacy,
+		OpenRouterTrainingVerified: orTrainingVerified,
 		Usage: TokenUsage{
 			PromptTokens:    wire.Usage.PromptTokens,
 			OutputTokens:    wire.Usage.CompletionTokens,
@@ -292,6 +315,111 @@ func (c *OpenAICompatClient) CompleteTurn(ctx context.Context, req TurnRequest) 
 		LatencyMS:    latencyMS,
 		InsightForge: companionMeta,
 	}, nil
+}
+
+func (c *OpenAICompatClient) isOpenRouterEndpoint() bool {
+	lowURL := strings.ToLower(c.baseURL)
+	lowID := strings.ToLower(strings.TrimSpace(c.cfg.ID))
+	return c.cfg.OpenRouterTrainingLane ||
+		c.cfg.OpenRouterPrefs != nil ||
+		strings.Contains(lowURL, "openrouter.ai") ||
+		lowID == "openrouter" ||
+		strings.HasPrefix(lowID, "openrouter_") ||
+		strings.HasPrefix(lowID, "openrouter-")
+}
+
+func (c *OpenAICompatClient) buildAndValidateOpenRouterPrefs(model string, needsParamSupport bool) (*OpenRouterProviderPrefs, bool, error) {
+	if c.cfg.OpenRouterTrainingLane {
+		if err := ValidateOpenRouterRuntimeCall(c.cfg.OpenRouterPrefs, true, model, c.cfg.ProvenancePolicy); err != nil {
+			return nil, false, fmt.Errorf("openai_compat (%s): %w", c.cfg.ID, err)
+		}
+		prefs := c.cfg.OpenRouterPrefs.Clone()
+		if needsParamSupport {
+			prefs.RequireParameters = true
+		}
+		return prefs, true, nil
+	}
+
+	if !c.isOpenRouterEndpoint() {
+		if c.cfg.RequireZDR && c.cfg.PrivacyTier == provenance.PrivacyUnpaidConsumer {
+			return nil, false, fmt.Errorf("openai_compat (%s): %w", c.cfg.ID, ErrUnpaidAPITierBlocked)
+		}
+		return nil, false, nil
+	}
+
+	if err := ValidateOpenRouterStructurePrefs(c.cfg.OpenRouterPrefs, false); err != nil {
+		return nil, false, fmt.Errorf("openai_compat (%s): %w", c.cfg.ID, err)
+	}
+	isFree := isOpenRouterFreeModel(model)
+	if isFree && (c.cfg.RequireZDR || c.cfg.PrivacyTier == provenance.PrivacyPaidZDR ||
+		(c.cfg.OpenRouterPrefs != nil && ((c.cfg.OpenRouterPrefs.ZDR != nil && *c.cfg.OpenRouterPrefs.ZDR) ||
+			strings.EqualFold(strings.TrimSpace(c.cfg.OpenRouterPrefs.DataCollection), "deny")))) {
+		return nil, false, fmt.Errorf("openai_compat (%s): %w (%q cannot satisfy ZDR / data_collection=deny)", c.cfg.ID, ErrUnpaidAPITierBlocked, model)
+	}
+
+	var prefs *OpenRouterProviderPrefs
+	if c.cfg.OpenRouterPrefs != nil {
+		prefs = c.cfg.OpenRouterPrefs.Clone()
+	}
+	// On live openrouter.ai runtime routes (or when ZDR/params are active), enforce
+	// `data_collection: "deny"` by default on paid routes so OpenRouter's platform
+	// default (`data_collection: "allow"`) never silently logs workspace code.
+	onOpenRouterCloud := strings.Contains(strings.ToLower(c.baseURL), "openrouter.ai")
+	if onOpenRouterCloud || c.cfg.RequireZDR || prefs != nil {
+		if prefs == nil {
+			prefs = &OpenRouterProviderPrefs{}
+		}
+		if strings.TrimSpace(prefs.DataCollection) == "" && !isFree {
+			prefs.DataCollection = "deny"
+		}
+		if c.cfg.RequireZDR {
+			t := true
+			prefs.ZDR = &t
+			prefs.DataCollection = "deny"
+		}
+		if needsParamSupport {
+			prefs.RequireParameters = true
+		}
+	}
+	return prefs, false, nil
+}
+
+func (c *OpenAICompatClient) resolveResponseProvenance(
+	requestedModel string,
+	prefs *OpenRouterProviderPrefs,
+	orTrainingVerified bool,
+) (provenance.OriginClass, provenance.BillingPrivacyTier) {
+	oc := c.cfg.OriginClass
+	if oc == "" {
+		switch {
+		case c.cfg.Kind == provenance.KindLocal:
+			oc = provenance.OriginLocalOllama
+		case orTrainingVerified:
+			oc = provenance.OriginOpenRouterOpenWeight
+		case c.isOpenRouterEndpoint():
+			oc = provenance.OriginOpenRouterClosed
+		default:
+			oc = provenance.OriginPaidAPIFirstParty
+		}
+	} else if c.cfg.OpenRouterTrainingLane && !orTrainingVerified {
+		oc = provenance.OriginOpenRouterClosed
+	}
+
+	bpt := c.cfg.PrivacyTier
+	if isOpenRouterFreeModel(requestedModel) {
+		bpt = provenance.PrivacyUnpaidConsumer
+	}
+	if bpt == "" {
+		switch {
+		case oc == provenance.OriginLocalOllama:
+			bpt = provenance.PrivacyLocal
+		case orTrainingVerified || (prefs != nil && prefs.ZDR != nil && *prefs.ZDR && strings.EqualFold(prefs.DataCollection, "deny")):
+			bpt = provenance.PrivacyPaidZDR
+		default:
+			bpt = provenance.PrivacyPaidStandard
+		}
+	}
+	return oc, bpt
 }
 
 type embedWireReq struct {

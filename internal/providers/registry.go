@@ -30,17 +30,20 @@ type Registry struct {
 // commercial_mode enforcement, Tier-2 user_cli_delegate opt-in, or live SQLite provider
 // spend records) when building a Registry.
 type RegistryOptions struct {
-	DotEnv               map[string]string
-	CommercialMode       bool
-	AllowUserCLIDelegate bool
-	AllowedCLIDelegates  []string
-	StoreRecords         map[string]store.ProviderRecord
-	HTTPClient           *http.Client
-	Now                  time.Time
-	NowFunc              func() time.Time
-	SpendState           SpendStateFunc
-	ReserveSpend         SpendReserveFunc
-	ReconcileSpend       SpendReconcileFunc
+	DotEnv                map[string]string
+	CommercialMode        bool
+	AllowUserCLIDelegate  bool
+	AllowedCLIDelegates   []string
+	RequirePaidAPIBilling bool
+	RequireZDR            bool
+	ProvenancePolicy      provenance.Policy
+	StoreRecords          map[string]store.ProviderRecord
+	HTTPClient            *http.Client
+	Now                   time.Time
+	NowFunc               func() time.Time
+	SpendState            SpendStateFunc
+	ReserveSpend          SpendReserveFunc
+	ReconcileSpend        SpendReconcileFunc
 }
 
 // NewRegistry instantiates TurnCompleter, TaskDelegator, and Embedder backends
@@ -139,23 +142,27 @@ func NewRegistry(cfg *FileConfig, opts RegistryOptions) (*Registry, error) {
 				return nil, fmt.Errorf("provider %q: %w", id, err)
 			}
 			client, err := NewOpenAICompatClient(OpenAICompatConfig{
-				ID:              id,
-				Backend:         effBackend,
-				Kind:            spec.Kind,
-				TOSClass:        spec.TOSClass,
-				Enabled:         enabled,
-				BaseURL:         spec.BaseURL,
-				APIKey:          apiKey,
-				APIKeyEnv:       spec.APIKeyEnv,
-				ImagesAPIKey:    ResolveEnv(imgEnv, opts.DotEnv),
-				ImagesAPIKeyEnv: imgEnv,
-				DefaultModel:    spec.DefaultModel,
-				EmbedModel:      embModel,
-				DualGPUModels:   spec.DualGPUModels,
-				RawPrefixHeader: spec.RawPrefixHeader,
-				AutoLeaseHeader: spec.AutoLeaseHeader,
-				Headers:         spec.Headers,
-				HTTPClient:      localHTTPClient,
+				ID:               id,
+				Backend:          effBackend,
+				Kind:             spec.Kind,
+				TOSClass:         spec.TOSClass,
+				OriginClass:      spec.EffectiveOriginClass(),
+				PrivacyTier:      spec.EffectiveBillingPrivacyTier(spec.DefaultModel),
+				RequireZDR:       opts.RequireZDR,
+				ProvenancePolicy: opts.ProvenancePolicy,
+				Enabled:          enabled,
+				BaseURL:          spec.BaseURL,
+				APIKey:           apiKey,
+				APIKeyEnv:        spec.APIKeyEnv,
+				ImagesAPIKey:     ResolveEnv(imgEnv, opts.DotEnv),
+				ImagesAPIKeyEnv:  imgEnv,
+				DefaultModel:     spec.DefaultModel,
+				EmbedModel:       embModel,
+				DualGPUModels:    spec.DualGPUModels,
+				RawPrefixHeader:  spec.RawPrefixHeader,
+				AutoLeaseHeader:  spec.AutoLeaseHeader,
+				Headers:          spec.Headers,
+				HTTPClient:       localHTTPClient,
 			})
 			if err != nil {
 				return nil, err
@@ -221,6 +228,7 @@ func NewRegistry(cfg *FileConfig, opts RegistryOptions) (*Registry, error) {
 					ID:                 id,
 					BYOK:               spec.BYOK,
 					TOSClass:           spec.TOSClass,
+					RequireZDR:         opts.RequireZDR || strings.EqualFold(strings.TrimSpace(spec.PrivacyTier), string(provenance.PrivacyPaidZDR)),
 					Enabled:            enabled,
 					BaseURL:            spec.BaseURL,
 					APIKey:             apiKey,
@@ -252,11 +260,20 @@ func NewRegistry(cfg *FileConfig, opts RegistryOptions) (*Registry, error) {
 				return nil, fmt.Errorf("provider %q: %w", id, err)
 			}
 			meteredClient, err := NewMeteredOpenAIClient(MeteredOpenAIConfig{
-				ID:                 id,
-				BYOK:               spec.BYOK,
-				APIFormat:          spec.EffectiveAPIFormat(),
-				TOSClass:           spec.TOSClass,
-				Enabled:            enabled,
+				ID:                     id,
+				BYOK:                   spec.BYOK,
+				APIFormat:              spec.EffectiveAPIFormat(),
+				TOSClass:               spec.TOSClass,
+				OriginClass:            spec.EffectiveOriginClass(),
+				BillingTier:            spec.BillingTier,
+				PrivacyTier:            spec.EffectiveBillingPrivacyTier(spec.DefaultModel),
+				CommercialMode:         opts.CommercialMode,
+				RequirePaidBilling:     opts.RequirePaidAPIBilling,
+				RequireZDR:             opts.RequireZDR,
+				OpenRouterTrainingLane: spec.OpenRouterTrainingLane,
+				OpenRouterPrefs:        spec.OpenRouterPrefs,
+				ProvenancePolicy:       opts.ProvenancePolicy,
+				Enabled:                enabled,
 				BaseURL:            spec.BaseURL,
 				APIKey:             apiKey,
 				APIKeyEnv:          spec.APIKeyEnv,

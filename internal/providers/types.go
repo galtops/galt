@@ -38,6 +38,30 @@ var (
 	// ErrCommercialModeBlocksCLI is returned when a consumer subscription_cli
 	// backend is invoked while commercial_mode is enabled.
 	ErrCommercialModeBlocksCLI = errors.New("providers: consumer subscription_cli backends are forbidden in commercial_mode (use metered_api with commercial API keys)")
+
+	// ErrOpenRouterTrainingDisabled is returned when an OpenRouter training-lane
+	// provider is invoked while ALLOW_OPENROUTER_TRAINING is false (default).
+	ErrOpenRouterTrainingDisabled = errors.New("providers: OpenRouter training lane is disabled (ALLOW_OPENROUTER_TRAINING=false; local-only training active)")
+
+	// ErrOpenRouterTrainingFlagsInvalid is returned when an OpenRouter training-lane
+	// call is missing any of the 4 mandatory provider privacy/distillation flags.
+	ErrOpenRouterTrainingFlagsInvalid = errors.New("providers: OpenRouter training lane requires provider={enforce_distillable_text:true, data_collection:\"deny\", zdr:true, allow_fallbacks:false}")
+
+	// ErrOpenRouterFallbackLockRequired is returned when OpenRouter `order` or `only`
+	// routing is configured without `allow_fallbacks: false`.
+	ErrOpenRouterFallbackLockRequired = errors.New("providers: OpenRouter order/only routing requires allow_fallbacks: false")
+
+	// ErrOpenRouterModelNotLicenseCleared is returned when an OpenRouter training-lane
+	// request or response uses an unpinned alias or non-permissive model variant.
+	ErrOpenRouterModelNotLicenseCleared = errors.New("providers: OpenRouter training lane requires an exact-pinned permissive open-weight model in the license allowlist")
+
+	// ErrUnpaidAPITierBlocked is returned when an unpaid/free API tier is used on
+	// a workload requiring verified paid-tier privacy/no-training protections.
+	ErrUnpaidAPITierBlocked = errors.New("providers: unpaid/free API tier blocked (active paid billing required to prevent upstream prompt training/review)")
+
+	// ErrZDRRequiredUnsupported is returned when a stateful or non-ZDR endpoint is
+	// invoked while require_zdr policy is active.
+	ErrZDRRequiredUnsupported = errors.New("providers: stateful or non-ZDR endpoint blocked under require_zdr policy")
 )
 
 // Supported commercial/local HTTP wire formats for ProviderSpec.APIFormat.
@@ -250,17 +274,64 @@ type InsightForgeTelemetry struct {
 	DeskMode         string  `json:"desk_mode"`
 }
 
+// OpenRouterProviderPrefs configures OpenRouter's `provider` routing, privacy,
+// zero-data-retention (`zdr`), fallback, and distillation-filtering contract.
+// Note: Uses current `zdr` boolean exclusively (never deprecated `enforce_zdr`).
+type OpenRouterProviderPrefs struct {
+	Order                  []string `yaml:"order,omitempty" json:"order,omitempty"`
+	Only                   []string `yaml:"only,omitempty" json:"only,omitempty"`
+	AllowFallbacks         *bool    `yaml:"allow_fallbacks,omitempty" json:"allow_fallbacks,omitempty"`
+	RequireParameters      bool     `yaml:"require_parameters,omitempty" json:"require_parameters,omitempty"`
+	DataCollection         string   `yaml:"data_collection,omitempty" json:"data_collection,omitempty"`
+	ZDR                    *bool    `yaml:"zdr,omitempty" json:"zdr,omitempty"`
+	EnforceDistillableText *bool    `yaml:"enforce_distillable_text,omitempty" json:"enforce_distillable_text,omitempty"`
+}
+
+// Clone returns a deep copy of OpenRouterProviderPrefs.
+func (p *OpenRouterProviderPrefs) Clone() *OpenRouterProviderPrefs {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if len(p.Order) > 0 {
+		cp.Order = append([]string(nil), p.Order...)
+	}
+	if len(p.Only) > 0 {
+		cp.Only = append([]string(nil), p.Only...)
+	}
+	if p.AllowFallbacks != nil {
+		v := *p.AllowFallbacks
+		cp.AllowFallbacks = &v
+	}
+	if p.ZDR != nil {
+		v := *p.ZDR
+		cp.ZDR = &v
+	}
+	if p.EnforceDistillableText != nil {
+		v := *p.EnforceDistillableText
+		cp.EnforceDistillableText = &v
+	}
+	return &cp
+}
+
 // TurnResponse contains the assistant reply, tool calls, authoritative resolved
-// model name, and normalized token usage from a stateless TurnCompleter call.
+// model name, response-boundary provenance, and normalized token usage from a
+// stateless TurnCompleter call.
 type TurnResponse struct {
-	Text             string
-	ReasoningContent string
-	ToolCalls        []ToolCall
-	FinishReason     string
-	Model            string // Resolved concrete model name (prefers x_insightforge.resolved_model)
-	Usage            TokenUsage
-	LatencyMS        int64
-	InsightForge     *InsightForgeTelemetry
+	Text                       string
+	ReasoningContent           string
+	ToolCalls                  []ToolCall
+	FinishReason               string
+	Model                      string // Resolved concrete model name (prefers x_insightforge.resolved_model)
+	RequestedModel             string
+	ServedModelVersion         string
+	ServedProvider             string
+	OriginClass                provenance.OriginClass
+	BillingPrivacyTier         provenance.BillingPrivacyTier
+	OpenRouterTrainingVerified bool
+	Usage                      TokenUsage
+	LatencyMS                  int64
+	InsightForge               *InsightForgeTelemetry
 }
 
 // TurnCompleter executes stateless HTTP /v1/chat/completions turns.
@@ -290,11 +361,14 @@ type TaskBrief struct {
 // DelegationResult captures the output and parsed/estimated token telemetry of
 // a headless subscription CLI invocation.
 type DelegationResult struct {
-	Text      string
-	Model     string
-	ExitCode  int
-	Usage     TokenUsage
-	LatencyMS int64
+	Text               string
+	Model              string
+	DownstreamModel    string // Observable underlying model selected inside the CLI subagent (e.g. agy)
+	OriginClass        provenance.OriginClass
+	BillingPrivacyTier provenance.BillingPrivacyTier
+	ExitCode           int
+	Usage              TokenUsage
+	LatencyMS          int64
 }
 
 // TaskDelegator executes bounded tasks via headless subscription CLIs (os/exec).

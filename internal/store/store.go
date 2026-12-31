@@ -51,9 +51,12 @@ var phase4CommercialMigrationSQL string
 //go:embed migrations/005_telemetry_outbox.sql
 var phase5TelemetryOutboxMigrationSQL string
 
+//go:embed migrations/006_provenance_v6.sql
+var phase6ProvenanceMigrationSQL string
+
 const (
 	// CurrentSchemaVersion is the Track-4 SQLite schema integer supported by this binary.
-	CurrentSchemaVersion = 5
+	CurrentSchemaVersion = 6
 	currentSchemaVersion = CurrentSchemaVersion
 
 	// SQLiteEngineVersion and SQLiteVecVersion describe the embedded zero-CGO WASM SQLite runtime.
@@ -244,6 +247,9 @@ func (s *SQLite) migrateAndValidateMeta(ctx context.Context, cfg Config) error {
 		if _, err := tx.ExecContext(ctx, phase5TelemetryOutboxMigrationSQL); err != nil {
 			return fmt.Errorf("apply 005_telemetry_outbox.sql: %w", err)
 		}
+		if err := applyProvenanceV6MigrationTx(ctx, tx); err != nil {
+			return fmt.Errorf("apply 006_provenance_v6.sql: %w", err)
+		}
 
 		nowStr := formatUTC(time.Now())
 		if _, err := tx.ExecContext(ctx,
@@ -260,7 +266,7 @@ func (s *SQLite) migrateAndValidateMeta(ctx context.Context, cfg Config) error {
 		s.embedModel = embedModel
 		s.embedDim = embedDim
 
-	case 1, 2, 3, 4, currentSchemaVersion:
+	case 1, 2, 3, 4, 5, currentSchemaVersion:
 		var dbSchemaVer int
 		var dbModel string
 		var dbDim int
@@ -297,6 +303,11 @@ func (s *SQLite) migrateAndValidateMeta(ctx context.Context, cfg Config) error {
 		if userVer < 5 {
 			if _, err := tx.ExecContext(ctx, phase5TelemetryOutboxMigrationSQL); err != nil {
 				return fmt.Errorf("upgrade v4->v5 (005_telemetry_outbox.sql): %w", err)
+			}
+		}
+		if userVer < 6 {
+			if err := applyProvenanceV6MigrationTx(ctx, tx); err != nil {
+				return fmt.Errorf("upgrade v5->v6 (006_provenance_v6.sql): %w", err)
 			}
 		}
 		if userVer < currentSchemaVersion {
@@ -354,6 +365,236 @@ func applyCommercialV4MigrationTx(ctx context.Context, tx *sql.Tx) error {
 	}
 	_, err := tx.ExecContext(ctx, phase4CommercialMigrationSQL)
 	return err
+}
+
+func applyProvenanceV6MigrationTx(ctx context.Context, tx *sql.Tx) error {
+	cols := []struct {
+		table string
+		col   string
+		ddl   string
+	}{
+		{"executions", "origin_class", `ALTER TABLE executions ADD COLUMN origin_class TEXT NOT NULL DEFAULT 'unknown'`},
+		{"executions", "billing_privacy_tier", `ALTER TABLE executions ADD COLUMN billing_privacy_tier TEXT NOT NULL DEFAULT 'unknown'`},
+		{"executions", "requested_model", `ALTER TABLE executions ADD COLUMN requested_model TEXT NOT NULL DEFAULT ''`},
+		{"executions", "served_model_version", `ALTER TABLE executions ADD COLUMN served_model_version TEXT NOT NULL DEFAULT ''`},
+		{"executions", "license_ref", `ALTER TABLE executions ADD COLUMN license_ref TEXT NOT NULL DEFAULT ''`},
+		{"executions", "judge_tainted", `ALTER TABLE executions ADD COLUMN judge_tainted INTEGER NOT NULL DEFAULT 0`},
+		{"executions", "training_eligible", `ALTER TABLE executions ADD COLUMN training_eligible INTEGER NOT NULL DEFAULT 0`},
+		{"executions", "training_judge_eligible", `ALTER TABLE executions ADD COLUMN training_judge_eligible INTEGER NOT NULL DEFAULT 0`},
+		{"recipes", "origin_execution_id", `ALTER TABLE recipes ADD COLUMN origin_execution_id TEXT NOT NULL DEFAULT ''`},
+		{"recipes", "origin_class", `ALTER TABLE recipes ADD COLUMN origin_class TEXT NOT NULL DEFAULT 'unknown'`},
+		{"recipes", "billing_privacy_tier", `ALTER TABLE recipes ADD COLUMN billing_privacy_tier TEXT NOT NULL DEFAULT 'unknown'`},
+		{"recipes", "requested_model", `ALTER TABLE recipes ADD COLUMN requested_model TEXT NOT NULL DEFAULT ''`},
+		{"recipes", "served_model_version", `ALTER TABLE recipes ADD COLUMN served_model_version TEXT NOT NULL DEFAULT ''`},
+		{"recipes", "license_ref", `ALTER TABLE recipes ADD COLUMN license_ref TEXT NOT NULL DEFAULT ''`},
+		{"recipes", "judge_tainted", `ALTER TABLE recipes ADD COLUMN judge_tainted INTEGER NOT NULL DEFAULT 0`},
+		{"recipes", "training_eligible", `ALTER TABLE recipes ADD COLUMN training_eligible INTEGER NOT NULL DEFAULT 0`},
+		{"recipes", "training_judge_eligible", `ALTER TABLE recipes ADD COLUMN training_judge_eligible INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, c := range cols {
+		exists, err := sqliteColumnExistsTx(ctx, tx, c.table, c.col)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.ExecContext(ctx, c.ddl); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Non-destructively backfill existing rows so legacy clean-room local records
+	// remain consistent with v6 triggers while paid/CLI/unknown rows fail closed.
+	backfillStatements := []string{
+		`UPDATE executions
+		 SET origin_class = CASE
+		     WHEN (SELECT kind FROM providers WHERE id = executions.provider_id) = 'local' THEN 'local_ollama'
+		     WHEN (SELECT kind FROM providers WHERE id = executions.provider_id) = 'subscription_cli' THEN
+		         CASE WHEN LOWER(provider_id) LIKE '%agy%' THEN 'agy_subagent' ELSE 'cli_subagent' END
+		     WHEN (SELECT kind FROM providers WHERE id = executions.provider_id) = 'metered_api' THEN
+		         CASE
+		             WHEN LOWER(provider_id) LIKE '%openrouter%' AND tos_class = 'open_permissive' THEN 'openrouter_openweight'
+		             WHEN LOWER(provider_id) LIKE '%openrouter%' THEN 'openrouter_closed'
+		             ELSE 'paid_api_first_party'
+		         END
+		     WHEN tos_class = 'user_local' THEN 'user_authored'
+		     ELSE 'unknown'
+		 END
+		 WHERE origin_class = 'unknown' OR origin_class = ''`,
+		`UPDATE executions
+		 SET billing_privacy_tier = CASE
+		     WHEN origin_class IN ('local_ollama', 'user_authored', 'cartridge_seed') THEN 'local'
+		     WHEN origin_class = 'openrouter_openweight' THEN 'paid_zdr'
+		     WHEN origin_class IN ('agy_subagent', 'cli_subagent')
+		       OR LOWER(model_name) = 'openrouter/free'
+		       OR LOWER(model_name) LIKE '%:free' THEN 'unpaid_consumer'
+		     WHEN origin_class IN ('paid_api_first_party', 'openrouter_closed') THEN 'paid_standard'
+		     ELSE 'unknown'
+		 END
+		 WHERE billing_privacy_tier = 'unknown' OR billing_privacy_tier = ''`,
+		`UPDATE executions
+		 SET requested_model = CASE WHEN requested_model = '' THEN model_name ELSE requested_model END,
+		     served_model_version = CASE WHEN served_model_version = '' THEN model_name ELSE served_model_version END,
+		     license_ref = CASE
+		         WHEN license_ref <> '' THEN license_ref
+		         WHEN source_license = 'Apache-2.0' THEN 'SPDX:Apache-2.0'
+		         WHEN source_license = 'MIT' THEN 'SPDX:MIT'
+		         WHEN source_license = 'CC0-1.0' THEN 'SPDX:CC0-1.0'
+		         WHEN source_license = 'User-Authored' THEN 'local:user-authored'
+		         WHEN source_license = 'GaltOps-Commercial' THEN 'galtops:commercial-notrain'
+		         ELSE 'restricted:notrain'
+		     END,
+		     training_eligible = CASE
+		         WHEN trainable = 1 AND judge_tainted = 0 AND verified_pass = 1 AND proprietary_lineage = 0
+		          AND commercial_cartridge_ref = '' AND source_license <> 'GaltOps-Commercial'
+		          AND origin_class IN ('local_ollama', 'openrouter_openweight', 'user_authored', 'cartridge_seed')
+		          AND billing_privacy_tier IN ('local', 'paid_zdr') THEN 1
+		         ELSE 0
+		     END,
+		     training_judge_eligible = CASE
+		         WHEN proprietary_lineage = 0 AND judge_tainted = 0
+		          AND commercial_cartridge_ref = '' AND source_license <> 'GaltOps-Commercial'
+		          AND source_license IN ('Apache-2.0', 'MIT', 'CC0-1.0', 'User-Authored')
+		          AND origin_class IN ('local_ollama', 'openrouter_openweight', 'user_authored', 'cartridge_seed')
+		          AND billing_privacy_tier IN ('local', 'paid_zdr') THEN 1
+		         ELSE 0
+		     END`,
+		`UPDATE executions SET trainable = training_eligible WHERE trainable <> training_eligible`,
+		`UPDATE recipes
+		 SET origin_class = CASE
+		     WHEN origin_provider = 'system:cartridge_seed' THEN 'cartridge_seed'
+		     WHEN origin_provider = 'system:user_local' OR tos_class = 'user_local' THEN 'user_authored'
+		     WHEN (SELECT kind FROM providers WHERE id = recipes.origin_provider) = 'local' THEN 'local_ollama'
+		     WHEN (SELECT kind FROM providers WHERE id = recipes.origin_provider) = 'subscription_cli' THEN
+		         CASE WHEN LOWER(origin_provider) LIKE '%agy%' THEN 'agy_subagent' ELSE 'cli_subagent' END
+		     WHEN (SELECT kind FROM providers WHERE id = recipes.origin_provider) = 'metered_api' THEN
+		         CASE
+		             WHEN LOWER(origin_provider) LIKE '%openrouter%' AND tos_class = 'open_permissive' THEN 'openrouter_openweight'
+		             WHEN LOWER(origin_provider) LIKE '%openrouter%' THEN 'openrouter_closed'
+		             ELSE 'paid_api_first_party'
+		         END
+		     ELSE 'unknown'
+		 END
+		 WHERE origin_class = 'unknown' OR origin_class = ''`,
+		`UPDATE recipes
+		 SET billing_privacy_tier = CASE
+		     WHEN origin_class IN ('local_ollama', 'user_authored', 'cartridge_seed') THEN 'local'
+		     WHEN origin_class = 'openrouter_openweight' THEN 'paid_zdr'
+		     WHEN origin_class IN ('agy_subagent', 'cli_subagent')
+		       OR LOWER(origin_model) = 'openrouter/free'
+		       OR LOWER(origin_model) LIKE '%:free' THEN 'unpaid_consumer'
+		     WHEN origin_class IN ('paid_api_first_party', 'openrouter_closed') THEN 'paid_standard'
+		     ELSE 'unknown'
+		 END
+		 WHERE billing_privacy_tier = 'unknown' OR billing_privacy_tier = ''`,
+		`UPDATE recipes
+		 SET requested_model = CASE WHEN requested_model = '' THEN origin_model ELSE requested_model END,
+		     served_model_version = CASE WHEN served_model_version = '' THEN origin_model ELSE served_model_version END,
+		     license_ref = CASE
+		         WHEN license_ref <> '' THEN license_ref
+		         WHEN source_license = 'Apache-2.0' THEN 'SPDX:Apache-2.0'
+		         WHEN source_license = 'MIT' THEN 'SPDX:MIT'
+		         WHEN source_license = 'CC0-1.0' THEN 'SPDX:CC0-1.0'
+		         WHEN source_license = 'User-Authored' THEN 'local:user-authored'
+		         WHEN source_license = 'GaltOps-Commercial' THEN 'galtops:commercial-notrain'
+		         ELSE 'restricted:notrain'
+		     END,
+		     training_eligible = CASE
+		         WHEN trainable = 1 AND judge_tainted = 0 AND verified_pass = 1 AND proprietary_lineage = 0
+		          AND commercial_cartridge_ref = '' AND source_license <> 'GaltOps-Commercial'
+		          AND origin_class IN ('local_ollama', 'openrouter_openweight', 'user_authored', 'cartridge_seed')
+		          AND billing_privacy_tier IN ('local', 'paid_zdr') THEN 1
+		         ELSE 0
+		     END,
+		     training_judge_eligible = CASE
+		         WHEN proprietary_lineage = 0 AND judge_tainted = 0
+		          AND commercial_cartridge_ref = '' AND source_license <> 'GaltOps-Commercial'
+		          AND source_license IN ('Apache-2.0', 'MIT', 'CC0-1.0', 'User-Authored')
+		          AND origin_class IN ('local_ollama', 'openrouter_openweight', 'user_authored', 'cartridge_seed')
+		          AND billing_privacy_tier IN ('local', 'paid_zdr') THEN 1
+		         ELSE 0
+		     END`,
+		`UPDATE recipes SET trainable = training_eligible WHERE trainable <> training_eligible`,
+	}
+	for _, stmt := range backfillStatements {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+
+	_, err := tx.ExecContext(ctx, phase6ProvenanceMigrationSQL)
+	return err
+}
+
+func resolveStoreOriginAndPrivacy(
+	provID string,
+	provKind provenance.ProviderKind,
+	provTOS provenance.TOSClass,
+	modelName string,
+	explicitOrigin provenance.OriginClass,
+	explicitPrivacy provenance.BillingPrivacyTier,
+	orTrainingVerified bool,
+) (provenance.OriginClass, provenance.BillingPrivacyTier) {
+	lowID := strings.ToLower(strings.TrimSpace(provID))
+	lowModel := strings.ToLower(strings.TrimSpace(modelName))
+	isFreeModel := lowModel == "openrouter/free" || strings.HasSuffix(lowModel, ":free")
+
+	var oc provenance.OriginClass
+	switch {
+	case explicitOrigin == provenance.OriginUnknown:
+		oc = provenance.OriginUnknown
+	case provID == provenance.SystemProviderSeed:
+		oc = provenance.OriginCartridgeSeed
+	case provID == provenance.SystemProviderUserLocal || provTOS == provenance.TOSUserLocal:
+		oc = provenance.OriginUserAuthored
+	case provKind == provenance.KindSubscriptionCLI || provKind == provenance.KindUserCLIDelegate:
+		if explicitOrigin == provenance.OriginAgySubagent || strings.Contains(lowID, "agy") {
+			oc = provenance.OriginAgySubagent
+		} else {
+			oc = provenance.OriginCLISubagent
+		}
+	case provKind == provenance.KindMeteredAPI:
+		if provTOS == provenance.TOSOpenPermissive && orTrainingVerified && !isFreeModel {
+			oc = provenance.OriginOpenRouterOpenWeight
+		} else if explicitOrigin == provenance.OriginOpenRouterClosed || strings.Contains(lowID, "openrouter") {
+			oc = provenance.OriginOpenRouterClosed
+		} else {
+			oc = provenance.OriginPaidAPIFirstParty
+		}
+	case provKind == provenance.KindLocal:
+		if explicitOrigin.Valid() && explicitOrigin != "" {
+			oc = explicitOrigin
+		} else {
+			oc = provenance.OriginLocalOllama
+		}
+	default:
+		if explicitOrigin.Valid() && explicitOrigin != "" {
+			oc = explicitOrigin
+		} else {
+			oc = provenance.OriginUnknown
+		}
+	}
+
+	var bpt provenance.BillingPrivacyTier
+	switch {
+	case explicitPrivacy == provenance.PrivacyUnknown:
+		bpt = provenance.PrivacyUnknown
+	case isFreeModel:
+		bpt = provenance.PrivacyUnpaidConsumer
+	case oc == provenance.OriginAgySubagent || oc == provenance.OriginCLISubagent:
+		bpt = provenance.PrivacyUnpaidConsumer
+	case explicitPrivacy.Valid() && explicitPrivacy != "":
+		bpt = explicitPrivacy
+	case oc == provenance.OriginLocalOllama || oc == provenance.OriginCartridgeSeed || oc == provenance.OriginUserAuthored:
+		bpt = provenance.PrivacyLocal
+	case oc == provenance.OriginOpenRouterOpenWeight:
+		bpt = provenance.PrivacyPaidZDR
+	case oc == provenance.OriginPaidAPIFirstParty || oc == provenance.OriginOpenRouterClosed:
+		bpt = provenance.PrivacyPaidStandard
+	default:
+		bpt = provenance.PrivacyUnknown
+	}
+	return oc, bpt
 }
 
 func sqliteColumnExistsTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -632,26 +873,37 @@ func (s *SQLite) UpsertRecipe(ctx context.Context, r Recipe, embedding []float32
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var provTOSStr string
-	if err := tx.QueryRowContext(ctx, `SELECT tos_class FROM providers WHERE id = ?`, r.OriginProvider).Scan(&provTOSStr); err != nil {
+	var provKindStr, provTOSStr string
+	if err := tx.QueryRowContext(ctx, `SELECT kind, tos_class FROM providers WHERE id = ?`, r.OriginProvider).Scan(&provKindStr, &provTOSStr); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", fmt.Errorf("%w: origin_provider %q", ErrNotFound, r.OriginProvider)
 		}
 		return "", fmt.Errorf("lookup origin_provider %q: %w", r.OriginProvider, err)
 	}
 
-	// Check if an existing row for (sig_hash, version) already carries proprietary
-	// or GaltOps-Commercial taint or whether its searchable text changed.
+	// Check if an existing row for (sig_hash, version) already carries proprietary,
+	// judge, or GaltOps-Commercial taint or whether its searchable text changed.
 	tainted := r.ProprietaryLineage
+	judgeTainted := r.JudgeTainted
 	commRef := strings.TrimSpace(r.CommercialCartridgeRef)
 	commSerial := strings.TrimSpace(r.CommercialBundleSerial)
 	commercialTainted := strings.TrimSpace(r.SourceLicense) == provenance.LicenseGaltOpsCommercial || commRef != ""
+	orVerified := r.OpenRouterTrainingVerified
+	reqModel := strings.TrimSpace(r.RequestedModel)
+	servedVer := strings.TrimSpace(r.ServedModelVersion)
+	explicitOrigin := r.OriginClass
+	explicitPrivacy := r.BillingPrivacyTier
+
 	if execID := strings.TrimSpace(r.OriginExecutionID); execID != "" {
-		var execLineage int
-		var execTOS, execLic, execCommRef, execCommSerial string
-		if err := tx.QueryRowContext(ctx,
-			`SELECT proprietary_lineage, tos_class, source_license, commercial_cartridge_ref, commercial_bundle_serial FROM executions WHERE id = ?`, execID,
-		).Scan(&execLineage, &execTOS, &execLic, &execCommRef, &execCommSerial); err != nil {
+		var execLineage, execJudgeTainted, execTrainElig int
+		var execTOS, execLic, execCommRef, execCommSerial, execOrigin, execPrivacy, execReqModel, execServedVer string
+		if err := tx.QueryRowContext(ctx, `
+			SELECT proprietary_lineage, judge_tainted, training_eligible, tos_class, source_license,
+			       commercial_cartridge_ref, commercial_bundle_serial,
+			       origin_class, billing_privacy_tier, requested_model, served_model_version
+			FROM executions WHERE id = ?`, execID,
+		).Scan(&execLineage, &execJudgeTainted, &execTrainElig, &execTOS, &execLic,
+			&execCommRef, &execCommSerial, &execOrigin, &execPrivacy, &execReqModel, &execServedVer); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return "", fmt.Errorf("%w: origin_execution_id %q", ErrNotFound, execID)
 			}
@@ -659,6 +911,24 @@ func (s *SQLite) UpsertRecipe(ctx context.Context, r Recipe, embedding []float32
 		}
 		if execLineage == 1 || provenance.TOSClass(execTOS) == provenance.TOSProprietary {
 			tainted = true
+		}
+		if execJudgeTainted == 1 {
+			judgeTainted = true
+		}
+		if execOrigin == string(provenance.OriginOpenRouterOpenWeight) && execTrainElig == 1 {
+			orVerified = true
+		}
+		if explicitOrigin == "" && execOrigin != "" {
+			explicitOrigin = provenance.OriginClass(execOrigin)
+		}
+		if explicitPrivacy == "" && execPrivacy != "" {
+			explicitPrivacy = provenance.BillingPrivacyTier(execPrivacy)
+		}
+		if reqModel == "" {
+			reqModel = execReqModel
+		}
+		if servedVer == "" {
+			servedVer = execServedVer
 		}
 		if execLic == provenance.LicenseGaltOpsCommercial || strings.TrimSpace(execCommRef) != "" {
 			commercialTainted = true
@@ -673,17 +943,20 @@ func (s *SQLite) UpsertRecipe(ctx context.Context, r Recipe, embedding []float32
 	textChanged := false
 	var existingID string
 	var prevTitle, prevIntent, prevTag, prevStack, prevSol, prevLic, prevCommRef, prevCommSerial string
-	var prevLineage int
+	var prevLineage, prevJudgeTaint int
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, title, intent, capability_tag, lang_stack, solution_pattern, proprietary_lineage, source_license, commercial_cartridge_ref, commercial_bundle_serial
+		SELECT id, title, intent, capability_tag, lang_stack, solution_pattern, proprietary_lineage, judge_tainted, source_license, commercial_cartridge_ref, commercial_bundle_serial
 		FROM recipes WHERE sig_hash = ? AND version = ?
-	`, r.SigHash, r.Version).Scan(&existingID, &prevTitle, &prevIntent, &prevTag, &prevStack, &prevSol, &prevLineage, &prevLic, &prevCommRef, &prevCommSerial)
+	`, r.SigHash, r.Version).Scan(&existingID, &prevTitle, &prevIntent, &prevTag, &prevStack, &prevSol, &prevLineage, &prevJudgeTaint, &prevLic, &prevCommRef, &prevCommSerial)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", fmt.Errorf("check existing recipe: %w", err)
 	}
 	if err == nil {
 		if prevLineage == 1 {
 			tainted = true
+		}
+		if prevJudgeTaint == 1 {
+			judgeTainted = true
 		}
 		if prevLic == provenance.LicenseGaltOpsCommercial || strings.TrimSpace(prevCommRef) != "" {
 			commercialTainted = true
@@ -698,16 +971,33 @@ func (s *SQLite) UpsertRecipe(ctx context.Context, r Recipe, embedding []float32
 			prevTag != r.CapabilityTag || prevStack != r.LangStack || prevSol != r.SolutionPattern
 	}
 
+	effOrigin, effPrivacy := resolveStoreOriginAndPrivacy(
+		r.OriginProvider, provenance.ProviderKind(provKindStr), provenance.TOSClass(provTOSStr),
+		r.OriginModel, explicitOrigin, explicitPrivacy, orVerified,
+	)
+	if reqModel == "" {
+		reqModel = strings.TrimSpace(r.OriginModel)
+	}
+	if servedVer == "" {
+		servedVer = strings.TrimSpace(r.OriginModel)
+	}
+
 	dec, err := provenance.Evaluate(provenance.Input{
-		ProviderTOS:        provenance.TOSClass(provTOSStr),
-		ModelName:          r.OriginModel,
-		DeclaredLicense:    r.SourceLicense,
-		VerifyStatus:       r.VerifyStatus,
-		RequestedTrainable: r.Trainable,
-		ProprietaryTainted: tainted,
-		CommercialTainted:  commercialTainted,
-		IsSeedOrStatic:     r.OriginProvider == provenance.SystemProviderSeed,
-		LicensePolicy:      s.LicensePolicy(),
+		ProviderTOS:                provenance.TOSClass(provTOSStr),
+		OriginClass:                effOrigin,
+		BillingPrivacyTier:         effPrivacy,
+		ModelName:                  r.OriginModel,
+		ServedModelVersion:         servedVer,
+		DeclaredLicense:            r.SourceLicense,
+		LicenseRef:                 r.LicenseRef,
+		VerifyStatus:               r.VerifyStatus,
+		RequestedTrainable:         r.Trainable || r.TrainingEligible,
+		ProprietaryTainted:         tainted,
+		CommercialTainted:          commercialTainted,
+		JudgeTainted:               judgeTainted,
+		OpenRouterTrainingVerified: orVerified,
+		IsSeedOrStatic:             r.OriginProvider == provenance.SystemProviderSeed,
+		LicensePolicy:              s.LicensePolicy(),
 	})
 	if err != nil {
 		return "", fmt.Errorf("evaluate recipe provenance: %w", err)
@@ -730,20 +1020,30 @@ func (s *SQLite) UpsertRecipe(ctx context.Context, r Recipe, embedding []float32
 	err = tx.QueryRowContext(ctx, `
 		INSERT INTO recipes (
 			id, sig_hash, title, intent, capability_tag, lang_stack, solution_pattern,
-			origin_provider, origin_model, tos_class, proprietary_lineage,
+			origin_provider, origin_model, origin_execution_id,
+			origin_class, billing_privacy_tier, requested_model, served_model_version, license_ref,
+			tos_class, proprietary_lineage, judge_tainted,
 			verify_status, verified_pass, source_license, trainable,
+			training_eligible, training_judge_eligible,
 			commercial_cartridge_ref, commercial_bundle_serial,
 			version, superseded_by, status,
 			use_count, pass_count, fail_count, flagged_fail_baseline, avg_adapt_tokens,
 			last_verified_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(sig_hash, version) DO UPDATE SET
 			title                    = excluded.title,
 			intent                   = excluded.intent,
 			capability_tag           = excluded.capability_tag,
 			lang_stack               = excluded.lang_stack,
 			solution_pattern         = excluded.solution_pattern,
+			origin_execution_id      = CASE WHEN recipes.origin_execution_id <> '' THEN recipes.origin_execution_id ELSE excluded.origin_execution_id END,
+			origin_class             = excluded.origin_class,
+			billing_privacy_tier     = excluded.billing_privacy_tier,
+			requested_model          = CASE WHEN excluded.requested_model <> '' THEN excluded.requested_model ELSE recipes.requested_model END,
+			served_model_version     = CASE WHEN excluded.served_model_version <> '' THEN excluded.served_model_version ELSE recipes.served_model_version END,
+			license_ref              = excluded.license_ref,
 			proprietary_lineage      = CASE WHEN recipes.proprietary_lineage = 1 THEN 1 ELSE excluded.proprietary_lineage END,
+			judge_tainted            = CASE WHEN recipes.judge_tainted = 1 THEN 1 ELSE excluded.judge_tainted END,
 			verify_status            = CASE WHEN recipes.verified_pass = 1 AND excluded.verify_status = 'not_run' THEN recipes.verify_status ELSE excluded.verify_status END,
 			verified_pass            = CASE WHEN recipes.verified_pass = 1 AND excluded.verify_status = 'not_run' THEN 1 ELSE excluded.verified_pass END,
 			source_license           = CASE
@@ -753,9 +1053,18 @@ func (s *SQLite) UpsertRecipe(ctx context.Context, r Recipe, embedding []float32
 				ELSE excluded.source_license
 			END,
 			trainable                = CASE
-				WHEN recipes.proprietary_lineage = 1 OR recipes.source_license = 'GaltOps-Commercial' OR recipes.commercial_cartridge_ref <> '' THEN 0
+				WHEN recipes.proprietary_lineage = 1 OR recipes.judge_tainted = 1 OR recipes.source_license = 'GaltOps-Commercial' OR recipes.commercial_cartridge_ref <> '' THEN 0
 				WHEN recipes.verified_pass = 1 AND excluded.verify_status = 'not_run' THEN recipes.trainable
 				ELSE excluded.trainable
+			END,
+			training_eligible        = CASE
+				WHEN recipes.proprietary_lineage = 1 OR recipes.judge_tainted = 1 OR recipes.source_license = 'GaltOps-Commercial' OR recipes.commercial_cartridge_ref <> '' THEN 0
+				WHEN recipes.verified_pass = 1 AND excluded.verify_status = 'not_run' THEN recipes.training_eligible
+				ELSE excluded.training_eligible
+			END,
+			training_judge_eligible  = CASE
+				WHEN recipes.proprietary_lineage = 1 OR recipes.judge_tainted = 1 OR recipes.source_license = 'GaltOps-Commercial' OR recipes.commercial_cartridge_ref <> '' THEN 0
+				ELSE excluded.training_judge_eligible
 			END,
 			commercial_cartridge_ref = CASE WHEN recipes.commercial_cartridge_ref <> '' THEN recipes.commercial_cartridge_ref ELSE excluded.commercial_cartridge_ref END,
 			commercial_bundle_serial = CASE WHEN recipes.commercial_bundle_serial <> '' THEN recipes.commercial_bundle_serial ELSE excluded.commercial_bundle_serial END,
@@ -766,8 +1075,11 @@ func (s *SQLite) UpsertRecipe(ctx context.Context, r Recipe, embedding []float32
 		RETURNING id, rowid_seq
 	`,
 		r.ID, r.SigHash, r.Title, r.Intent, r.CapabilityTag, r.LangStack, r.SolutionPattern,
-		r.OriginProvider, strings.TrimSpace(r.OriginModel), string(dec.TOSClass), boolToInt(dec.ProprietaryLineage),
+		r.OriginProvider, strings.TrimSpace(r.OriginModel), strings.TrimSpace(r.OriginExecutionID),
+		string(dec.OriginClass), string(dec.BillingPrivacyTier), reqModel, servedVer, dec.LicenseRef,
+		string(dec.TOSClass), boolToInt(dec.ProprietaryLineage), boolToInt(dec.JudgeTainted),
 		string(dec.VerifyStatus), boolToInt(dec.VerifiedPass), dec.SourceLicense, boolToInt(dec.Trainable),
+		boolToInt(dec.TrainingEligible), boolToInt(dec.TrainingJudgeEligible),
 		commRef, commSerial,
 		r.Version, supVal, string(r.Status),
 		r.UseCount, r.PassCount, r.FailCount, r.FlaggedFailBaseline, r.AvgAdaptTokens,
@@ -841,8 +1153,11 @@ func (s *SQLite) GetRecipe(ctx context.Context, id string) (Recipe, error) {
 const recipeSelectColumns = `
 	SELECT
 		rowid_seq, id, sig_hash, title, intent, capability_tag, lang_stack, solution_pattern,
-		origin_provider, origin_model, tos_class, proprietary_lineage,
+		origin_provider, origin_model, origin_execution_id,
+		origin_class, billing_privacy_tier, requested_model, served_model_version, license_ref,
+		tos_class, proprietary_lineage, judge_tainted,
 		verify_status, verified_pass, source_license, trainable,
+		training_eligible, training_judge_eligible,
 		commercial_cartridge_ref, commercial_bundle_serial,
 		version, COALESCE(superseded_by, ''), status,
 		use_count, pass_count, fail_count, flagged_fail_baseline, avg_adapt_tokens,
@@ -855,14 +1170,17 @@ type rowScanner interface {
 
 func scanRecipeRow(rs rowScanner) (Recipe, error) {
 	var r Recipe
-	var tosStr, verStatusStr, statusStr, createdStr, updatedStr string
-	var lineageInt, verPassInt, trainInt int
+	var originClassStr, privacyStr, tosStr, verStatusStr, statusStr, createdStr, updatedStr string
+	var lineageInt, judgeTaintInt, verPassInt, trainInt, trainEligInt, judgeEligInt int
 	var lastVerNull sql.NullString
 
 	err := rs.Scan(
 		&r.RowIDSeq, &r.ID, &r.SigHash, &r.Title, &r.Intent, &r.CapabilityTag, &r.LangStack, &r.SolutionPattern,
-		&r.OriginProvider, &r.OriginModel, &tosStr, &lineageInt,
+		&r.OriginProvider, &r.OriginModel, &r.OriginExecutionID,
+		&originClassStr, &privacyStr, &r.RequestedModel, &r.ServedModelVersion, &r.LicenseRef,
+		&tosStr, &lineageInt, &judgeTaintInt,
 		&verStatusStr, &verPassInt, &r.SourceLicense, &trainInt,
+		&trainEligInt, &judgeEligInt,
 		&r.CommercialCartridgeRef, &r.CommercialBundleSerial,
 		&r.Version, &r.SupersededBy, &statusStr,
 		&r.UseCount, &r.PassCount, &r.FailCount, &r.FlaggedFailBaseline, &r.AvgAdaptTokens,
@@ -871,11 +1189,16 @@ func scanRecipeRow(rs rowScanner) (Recipe, error) {
 	if err != nil {
 		return Recipe{}, err
 	}
+	r.OriginClass = provenance.OriginClass(originClassStr)
+	r.BillingPrivacyTier = provenance.BillingPrivacyTier(privacyStr)
 	r.TOSClass = provenance.TOSClass(tosStr)
 	r.ProprietaryLineage = lineageInt == 1
+	r.JudgeTainted = judgeTaintInt == 1
 	r.VerifyStatus = provenance.VerifyStatus(verStatusStr)
 	r.VerifiedPass = verPassInt == 1
 	r.Trainable = trainInt == 1
+	r.TrainingEligible = trainEligInt == 1
+	r.TrainingJudgeEligible = judgeEligInt == 1
 	r.Status = RecipeStatus(statusStr)
 	if lastVerNull.Valid && lastVerNull.String != "" {
 		if t, err := time.Parse(timeFormatUTC, lastVerNull.String); err == nil {
@@ -1140,12 +1463,12 @@ func (s *SQLite) RecordExecution(ctx context.Context, exec ExecutionRecord) (Exe
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var provTOSStr, prevSpendMonth string
+	var provKindStr, provTOSStr, prevSpendMonth string
 	var prevSpentUSD float64
 	err = tx.QueryRowContext(ctx,
-		`SELECT tos_class, spent_month_usd, spend_month FROM providers WHERE id = ? AND kind <> 'system'`,
+		`SELECT kind, tos_class, spent_month_usd, spend_month FROM providers WHERE id = ? AND kind <> 'system'`,
 		exec.ProviderID,
-	).Scan(&provTOSStr, &prevSpentUSD, &prevSpendMonth)
+	).Scan(&provKindStr, &provTOSStr, &prevSpentUSD, &prevSpendMonth)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ExecutionRecord{}, fmt.Errorf("%w: provider %q", ErrNotFound, exec.ProviderID)
@@ -1153,18 +1476,19 @@ func (s *SQLite) RecordExecution(ctx context.Context, exec ExecutionRecord) (Exe
 		return ExecutionRecord{}, fmt.Errorf("lookup provider %q: %w", exec.ProviderID, err)
 	}
 
-	// Inspect parent execution and every injected recipe hint for proprietary or commercial taint.
+	// Inspect parent execution and every injected recipe hint for proprietary, judge, or commercial taint.
 	tainted := exec.ProprietaryLineage
+	judgeTainted := exec.JudgeTainted
 	commRef := strings.TrimSpace(exec.CommercialCartridgeRef)
 	commSerial := strings.TrimSpace(exec.CommercialBundleSerial)
 	commercialTainted := strings.TrimSpace(exec.SourceLicense) == provenance.LicenseGaltOpsCommercial || commRef != ""
 
 	if parentID := strings.TrimSpace(exec.ParentExecutionID); parentID != "" {
-		var parentLineage int
+		var parentLineage, parentJudgeTaint int
 		var parentTOS, parentLic, parentCommRef, parentCommSerial string
 		if err := tx.QueryRowContext(ctx,
-			`SELECT proprietary_lineage, tos_class, source_license, commercial_cartridge_ref, commercial_bundle_serial FROM executions WHERE id = ?`, parentID,
-		).Scan(&parentLineage, &parentTOS, &parentLic, &parentCommRef, &parentCommSerial); err != nil {
+			`SELECT proprietary_lineage, judge_tainted, tos_class, source_license, commercial_cartridge_ref, commercial_bundle_serial FROM executions WHERE id = ?`, parentID,
+		).Scan(&parentLineage, &parentJudgeTaint, &parentTOS, &parentLic, &parentCommRef, &parentCommSerial); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ExecutionRecord{}, fmt.Errorf("%w: parent_execution_id %q", ErrNotFound, parentID)
 			}
@@ -1172,6 +1496,9 @@ func (s *SQLite) RecordExecution(ctx context.Context, exec ExecutionRecord) (Exe
 		}
 		if parentLineage == 1 || provenance.TOSClass(parentTOS) == provenance.TOSProprietary {
 			tainted = true
+		}
+		if parentJudgeTaint == 1 {
+			judgeTainted = true
 		}
 		if parentLic == provenance.LicenseGaltOpsCommercial || strings.TrimSpace(parentCommRef) != "" {
 			commercialTainted = true
@@ -1195,6 +1522,9 @@ func (s *SQLite) RecordExecution(ctx context.Context, exec ExecutionRecord) (Exe
 			}
 			return ExecutionRecord{}, fmt.Errorf("lookup recipe %q lineage: %w", rid, err)
 		}
+		// Notice: recLineage == 1 (proprietary_lineage) propagates to derived runs so
+		// second-hop RAG reuse of a proprietary-steered fix never leaks into LoRA weights,
+		// whereas post-hoc judge_tainted=1 on a pure local recipe does NOT poison future local RAG runs.
 		if recLineage == 1 || provenance.TOSClass(recTOS) == provenance.TOSProprietary {
 			tainted = true
 		}
@@ -1209,26 +1539,53 @@ func (s *SQLite) RecordExecution(ctx context.Context, exec ExecutionRecord) (Exe
 		}
 	}
 
+	reqModel := strings.TrimSpace(exec.RequestedModel)
+	if reqModel == "" {
+		reqModel = exec.ModelName
+	}
+	servedVer := strings.TrimSpace(exec.ServedModelVersion)
+	if servedVer == "" {
+		servedVer = exec.ModelName
+	}
+	effOrigin, effPrivacy := resolveStoreOriginAndPrivacy(
+		exec.ProviderID, provenance.ProviderKind(provKindStr), provenance.TOSClass(provTOSStr),
+		exec.ModelName, exec.OriginClass, exec.BillingPrivacyTier, exec.OpenRouterTrainingVerified,
+	)
+
 	dec, err := provenance.Evaluate(provenance.Input{
-		ProviderTOS:        provenance.TOSClass(provTOSStr),
-		ModelName:          exec.ModelName,
-		DeclaredLicense:    exec.SourceLicense,
-		VerifyStatus:       exec.VerifyStatus,
-		RequestedTrainable: exec.Trainable,
-		ProprietaryTainted: tainted,
-		CommercialTainted:  commercialTainted,
-		LicensePolicy:      s.LicensePolicy(),
+		ProviderTOS:                provenance.TOSClass(provTOSStr),
+		OriginClass:                effOrigin,
+		BillingPrivacyTier:         effPrivacy,
+		ModelName:                  exec.ModelName,
+		ServedModelVersion:         servedVer,
+		DeclaredLicense:            exec.SourceLicense,
+		LicenseRef:                 exec.LicenseRef,
+		VerifyStatus:               exec.VerifyStatus,
+		RequestedTrainable:         exec.Trainable || exec.TrainingEligible,
+		ProprietaryTainted:         tainted,
+		CommercialTainted:          commercialTainted,
+		JudgeTainted:               judgeTainted,
+		OpenRouterTrainingVerified: exec.OpenRouterTrainingVerified,
+		LicensePolicy:              s.LicensePolicy(),
 	})
 	if err != nil {
 		return ExecutionRecord{}, fmt.Errorf("evaluate execution provenance: %w", err)
 	}
 
+	exec.RequestedModel = reqModel
+	exec.ServedModelVersion = servedVer
+	exec.OriginClass = dec.OriginClass
+	exec.BillingPrivacyTier = dec.BillingPrivacyTier
 	exec.TOSClass = dec.TOSClass
 	exec.ProprietaryLineage = dec.ProprietaryLineage
+	exec.JudgeTainted = dec.JudgeTainted
 	exec.VerifyStatus = dec.VerifyStatus
 	exec.VerifiedPass = dec.VerifiedPass
 	exec.SourceLicense = dec.SourceLicense
+	exec.LicenseRef = dec.LicenseRef
 	exec.Trainable = dec.Trainable
+	exec.TrainingEligible = dec.TrainingEligible
+	exec.TrainingJudgeEligible = dec.TrainingJudgeEligible
 	exec.CommercialCartridgeRef = commRef
 	exec.CommercialBundleSerial = commSerial
 
@@ -1244,19 +1601,24 @@ func (s *SQLite) RecordExecution(ctx context.Context, exec ExecutionRecord) (Exe
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO executions (
 			id, parent_execution_id, project_name, task_tier, capability_tag,
-			provider_id, model_name, recipe_id,
+			provider_id, model_name, requested_model, served_model_version,
+			origin_class, billing_privacy_tier, license_ref,
+			recipe_id,
 			prompt_tokens, output_tokens, cached_tokens, est_cost_usd,
-			tos_class, proprietary_lineage, verify_status, verified_pass,
-			source_license, trainable,
+			tos_class, proprietary_lineage, judge_tainted, verify_status, verified_pass,
+			source_license, trainable, training_eligible, training_judge_eligible,
 			commercial_cartridge_ref, commercial_bundle_serial,
 			latency_ms, prompt_text, output_text, failure_excerpt, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		exec.ID, parentVal, exec.ProjectName, exec.TaskTier, exec.CapabilityTag,
-		exec.ProviderID, exec.ModelName, primaryRecVal,
+		exec.ProviderID, exec.ModelName, exec.RequestedModel, exec.ServedModelVersion,
+		string(exec.OriginClass), string(exec.BillingPrivacyTier), exec.LicenseRef,
+		primaryRecVal,
 		exec.PromptTokens, exec.OutputTokens, exec.CachedTokens, exec.EstCostUSD,
-		string(exec.TOSClass), boolToInt(exec.ProprietaryLineage), string(exec.VerifyStatus), boolToInt(exec.VerifiedPass),
-		exec.SourceLicense, boolToInt(exec.Trainable),
+		string(exec.TOSClass), boolToInt(exec.ProprietaryLineage), boolToInt(exec.JudgeTainted),
+		string(exec.VerifyStatus), boolToInt(exec.VerifiedPass),
+		exec.SourceLicense, boolToInt(exec.Trainable), boolToInt(exec.TrainingEligible), boolToInt(exec.TrainingJudgeEligible),
 		exec.CommercialCartridgeRef, exec.CommercialBundleSerial,
 		exec.LatencyMS, exec.PromptText, exec.OutputText, exec.FailureExcerpt, createdStr,
 	)
@@ -1347,19 +1709,6 @@ func (s *SQLite) FinalizeExecutionVerification(
 	if strings.TrimSpace(exec.ID) == "" {
 		return ExecutionRecord{}, errors.New("store: execution id is required")
 	}
-	dec, err := provenance.Evaluate(provenance.Input{
-		ProviderTOS:        exec.TOSClass,
-		ModelName:          exec.ModelName,
-		DeclaredLicense:    exec.SourceLicense,
-		VerifyStatus:       verStatus,
-		RequestedTrainable: requestedTrainable,
-		ProprietaryTainted: exec.ProprietaryLineage,
-		CommercialTainted:  strings.TrimSpace(exec.SourceLicense) == provenance.LicenseGaltOpsCommercial || strings.TrimSpace(exec.CommercialCartridgeRef) != "",
-		LicensePolicy:      s.LicensePolicy(),
-	})
-	if err != nil {
-		return ExecutionRecord{}, fmt.Errorf("evaluate finalized provenance: %w", err)
-	}
 
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -1367,19 +1716,50 @@ func (s *SQLite) FinalizeExecutionVerification(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var prevVerStatus string
-	if err := tx.QueryRowContext(ctx, `SELECT verify_status FROM executions WHERE id = ?`, exec.ID).Scan(&prevVerStatus); err != nil {
+	var prevVerStatus, dbTOSStr, dbOriginStr, dbPrivacyStr, dbModelName, dbServedVer, dbLic, dbLicRef, dbCommRef string
+	var dbLineageInt, dbJudgeTaintInt int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT verify_status, tos_class, origin_class, billing_privacy_tier, model_name,
+		       served_model_version, source_license, license_ref, commercial_cartridge_ref,
+		       proprietary_lineage, judge_tainted
+		FROM executions WHERE id = ?
+	`, exec.ID).Scan(&prevVerStatus, &dbTOSStr, &dbOriginStr, &dbPrivacyStr, &dbModelName,
+		&dbServedVer, &dbLic, &dbLicRef, &dbCommRef, &dbLineageInt, &dbJudgeTaintInt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ExecutionRecord{}, fmt.Errorf("%w: execution %q", ErrNotFound, exec.ID)
 		}
 		return ExecutionRecord{}, fmt.Errorf("lookup execution %q verification: %w", exec.ID, err)
 	}
 
+	orVerified := dbOriginStr == string(provenance.OriginOpenRouterOpenWeight) && dbPrivacyStr == string(provenance.PrivacyPaidZDR)
+	dec, err := provenance.Evaluate(provenance.Input{
+		ProviderTOS:                provenance.TOSClass(dbTOSStr),
+		OriginClass:                provenance.OriginClass(dbOriginStr),
+		BillingPrivacyTier:         provenance.BillingPrivacyTier(dbPrivacyStr),
+		ModelName:                  dbModelName,
+		ServedModelVersion:         dbServedVer,
+		DeclaredLicense:            dbLic,
+		LicenseRef:                 dbLicRef,
+		VerifyStatus:               verStatus,
+		RequestedTrainable:         requestedTrainable,
+		ProprietaryTainted:         dbLineageInt == 1 || exec.ProprietaryLineage,
+		CommercialTainted:          dbLic == provenance.LicenseGaltOpsCommercial || strings.TrimSpace(dbCommRef) != "",
+		JudgeTainted:               dbJudgeTaintInt == 1 || exec.JudgeTainted,
+		OpenRouterTrainingVerified: orVerified,
+		LicensePolicy:              s.LicensePolicy(),
+	})
+	if err != nil {
+		return ExecutionRecord{}, fmt.Errorf("evaluate finalized provenance: %w", err)
+	}
+
 	res, err := tx.ExecContext(ctx, `
 		UPDATE executions
-		SET verify_status = ?, verified_pass = ?, trainable = ?, failure_excerpt = ?
+		SET verify_status = ?, verified_pass = ?, trainable = ?, training_eligible = ?, training_judge_eligible = ?,
+		    source_license = ?, license_ref = ?, failure_excerpt = ?
 		WHERE id = ?
-	`, string(dec.VerifyStatus), boolToInt(dec.VerifiedPass), boolToInt(dec.Trainable), failureExcerpt, exec.ID)
+	`, string(dec.VerifyStatus), boolToInt(dec.VerifiedPass), boolToInt(dec.Trainable),
+		boolToInt(dec.TrainingEligible), boolToInt(dec.TrainingJudgeEligible),
+		dec.SourceLicense, dec.LicenseRef, failureExcerpt, exec.ID)
 	if err != nil {
 		return ExecutionRecord{}, fmt.Errorf("update execution %q verification: %w", exec.ID, err)
 	}
@@ -1426,8 +1806,47 @@ func (s *SQLite) FinalizeExecutionVerification(
 	exec.VerifyStatus = dec.VerifyStatus
 	exec.VerifiedPass = dec.VerifiedPass
 	exec.Trainable = dec.Trainable
+	exec.TrainingEligible = dec.TrainingEligible
+	exec.TrainingJudgeEligible = dec.TrainingJudgeEligible
+	exec.OriginClass = dec.OriginClass
+	exec.BillingPrivacyTier = dec.BillingPrivacyTier
+	exec.SourceLicense = dec.SourceLicense
+	exec.LicenseRef = dec.LicenseRef
 	exec.FailureExcerpt = failureExcerpt
 	return exec, nil
+}
+
+// MarkExecutionJudgeTainted atomically sets judge_tainted = 1 (and training_eligible = 0,
+// trainable = 0, training_judge_eligible = 0) on execID and any recipes captured from
+// execID, WITHOUT setting proprietary_lineage = 1 so the cached recipe remains usable
+// in local RAG retrieval without transitively poisoning unrelated future local runs.
+func (s *SQLite) MarkExecutionJudgeTainted(ctx context.Context, execID string) error {
+	trimmed := strings.TrimSpace(execID)
+	if trimmed == "" {
+		return nil
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE executions
+		SET judge_tainted = 1, trainable = 0, training_eligible = 0, training_judge_eligible = 0
+		WHERE id = ?
+	`, trimmed); err != nil {
+		return fmt.Errorf("mark execution %q judge_tainted: %w", trimmed, err)
+	}
+	nowStr := formatUTC(time.Now().UTC())
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE recipes
+		SET judge_tainted = 1, trainable = 0, training_eligible = 0, training_judge_eligible = 0, updated_at = ?
+		WHERE origin_execution_id = ?
+	`, nowStr, trimmed); err != nil {
+		return fmt.Errorf("mark recipes for execution %q judge_tainted: %w", trimmed, err)
+	}
+	return tx.Commit()
 }
 
 // IsExecutionCommercialTainted reports whether execID carries GaltOps-Commercial provenance.
@@ -1624,25 +2043,29 @@ func (s *SQLite) GetTokenCalibration(ctx context.Context, providerID, modelName 
 func (s *SQLite) GetExecution(ctx context.Context, id string) (ExecutionRecord, error) {
 	var e ExecutionRecord
 	var parentNull, recNull sql.NullString
-	var tosStr, verStatusStr, createdStr string
-	var lineageInt, verPassInt, trainInt int
+	var originStr, privacyStr, tosStr, verStatusStr, createdStr string
+	var lineageInt, judgeTaintInt, verPassInt, trainInt, trainEligInt, judgeEligInt int
 
 	err := s.reader.QueryRowContext(ctx, `
 		SELECT
 			id, parent_execution_id, project_name, task_tier, capability_tag,
-			provider_id, model_name, recipe_id,
+			provider_id, model_name, requested_model, served_model_version,
+			origin_class, billing_privacy_tier, license_ref,
+			recipe_id,
 			prompt_tokens, output_tokens, cached_tokens, est_cost_usd,
-			tos_class, proprietary_lineage, verify_status, verified_pass,
-			source_license, trainable,
+			tos_class, proprietary_lineage, judge_tainted, verify_status, verified_pass,
+			source_license, trainable, training_eligible, training_judge_eligible,
 			commercial_cartridge_ref, commercial_bundle_serial,
 			latency_ms, prompt_text, output_text, failure_excerpt, created_at
 		FROM executions WHERE id = ?
 	`, strings.TrimSpace(id)).Scan(
 		&e.ID, &parentNull, &e.ProjectName, &e.TaskTier, &e.CapabilityTag,
-		&e.ProviderID, &e.ModelName, &recNull,
+		&e.ProviderID, &e.ModelName, &e.RequestedModel, &e.ServedModelVersion,
+		&originStr, &privacyStr, &e.LicenseRef,
+		&recNull,
 		&e.PromptTokens, &e.OutputTokens, &e.CachedTokens, &e.EstCostUSD,
-		&tosStr, &lineageInt, &verStatusStr, &verPassInt,
-		&e.SourceLicense, &trainInt,
+		&tosStr, &lineageInt, &judgeTaintInt, &verStatusStr, &verPassInt,
+		&e.SourceLicense, &trainInt, &trainEligInt, &judgeEligInt,
 		&e.CommercialCartridgeRef, &e.CommercialBundleSerial,
 		&e.LatencyMS, &e.PromptText, &e.OutputText, &e.FailureExcerpt, &createdStr,
 	)
@@ -1654,11 +2077,17 @@ func (s *SQLite) GetExecution(ctx context.Context, id string) (ExecutionRecord, 
 	}
 	e.ParentExecutionID = parentNull.String
 	e.RecipeID = recNull.String
+	e.OriginClass = provenance.OriginClass(originStr)
+	e.BillingPrivacyTier = provenance.BillingPrivacyTier(privacyStr)
+	e.OpenRouterTrainingVerified = e.OriginClass == provenance.OriginOpenRouterOpenWeight && e.BillingPrivacyTier == provenance.PrivacyPaidZDR
 	e.TOSClass = provenance.TOSClass(tosStr)
 	e.ProprietaryLineage = lineageInt == 1
+	e.JudgeTainted = judgeTaintInt == 1
 	e.VerifyStatus = provenance.VerifyStatus(verStatusStr)
 	e.VerifiedPass = verPassInt == 1
 	e.Trainable = trainInt == 1
+	e.TrainingEligible = trainEligInt == 1
+	e.TrainingJudgeEligible = judgeEligInt == 1
 	e.CreatedAt, _ = time.Parse(timeFormatUTC, createdStr)
 
 	rows, err := s.reader.QueryContext(ctx,

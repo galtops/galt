@@ -1795,6 +1795,17 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 			revRes.Verdict, revRes.ReviewerProvider, revRes.ReviewerModel, revRes.BriefPath, revRes.Feedback,
 		)
 		switch revRes.Verdict {
+		case router.ReviewVerdictPass:
+			if rtEnv.policy != nil && rtEnv.policy.Provenance.StrictJudgeIsolation &&
+				(!revRes.Attempt.Execution.TrainingJudgeEligible || revRes.Attempt.Execution.ProprietaryLineage || revRes.Attempt.Execution.TOSClass == provenance.TOSProprietary) &&
+				res.Final.Execution.ID != "" {
+				if mErr := rtEnv.store.MarkExecutionJudgeTainted(ctx, res.Final.Execution.ID); mErr == nil {
+					res.Final.Execution.JudgeTainted = true
+					res.Final.Execution.Trainable = false
+					res.Final.Execution.TrainingEligible = false
+					res.Final.Execution.TrainingJudgeEligible = false
+				}
+			}
 		case router.ReviewVerdictRevise:
 			if a.Stderr != nil {
 				fmt.Fprintf(a.Stderr, "[review] feeding punch-list back to worker (%s) for 1 verified revision pass ...\n", tag)
@@ -1819,7 +1830,7 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 				DisableMCP:             noMCP,
 				BypassMeteredShield:    noShield,
 				ParentExecutionID:      revRes.Attempt.Execution.ID,
-				ForceProprietaryTaint:  revRes.Attempt.Execution.ProprietaryLineage || revRes.Attempt.Execution.TOSClass == provenance.TOSProprietary,
+				ForceProprietaryTaint:  !revRes.Attempt.Execution.TrainingJudgeEligible || revRes.Attempt.Execution.ProprietaryLineage || revRes.Attempt.Execution.TOSClass == provenance.TOSProprietary,
 				CaptureRecipe:          captureRecipe,
 				RunVerification:        true,
 				SandboxOverride:        sandboxMode,
@@ -1885,6 +1896,14 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 			}
 		case router.ReviewVerdictHuman:
 			if humanEsc != nil {
+				reviewerTaintsSteering := !revRes.Attempt.Execution.TrainingJudgeEligible ||
+					revRes.Attempt.Execution.ProprietaryLineage ||
+					revRes.Attempt.Execution.TOSClass == provenance.TOSProprietary
+				humanParentID := res.Final.Execution.ID
+				humanForceTaint := res.Final.Execution.ProprietaryLineage || reviewerTaintsSteering
+				if reviewerTaintsSteering && strings.TrimSpace(revRes.Attempt.Execution.ID) != "" {
+					humanParentID = revRes.Attempt.Execution.ID
+				}
 				hq := agent.HumanQuestion{
 					Reason:         router.HumanTriggerReviewHuman,
 					Question:       "Peer reviewer flagged an architectural/policy decision requiring operator sign-off.",
@@ -1913,7 +1932,7 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 						RunVerification:     runVerify,
 						CaptureRecipe:       captureRecipe,
 						BypassMeteredShield: noShield,
-						ParentExecutionID:   res.Final.Execution.ID,
+						ParentExecutionID:   humanParentID,
 						Question:            hq,
 						WorkerOutput:        res.Final.OutputText,
 						ModifiedFiles:       res.Final.ModifiedFiles,
@@ -1976,8 +1995,8 @@ func (a *App) runTask(ctx context.Context, args []string) error {
 							MaxAgentTurns:          maxTurns,
 							CompactionBudgetTokens: compactionBudget,
 							BypassMeteredShield:    noShield,
-							ParentExecutionID:      res.Final.Execution.ID,
-							ForceProprietaryTaint:  res.Final.Execution.ProprietaryLineage,
+							ParentExecutionID:      humanParentID,
+							ForceProprietaryTaint:  humanForceTaint,
 							CaptureRecipe:          captureRecipe,
 							RunVerification:        true,
 							SandboxOverride:        sandboxMode,
@@ -2730,11 +2749,14 @@ func (a *App) openRuntime(ctx context.Context, g globalOpts) (*runtimeEnv, error
 	}
 
 	reg, err := providers.NewRegistry(fileCfg, providers.RegistryOptions{
-		DotEnv:               dotEnv,
-		CommercialMode:       polCfg.CommercialModeEnabled(),
-		AllowUserCLIDelegate: polCfg.UserCLIDelegateEnabled(),
-		AllowedCLIDelegates:  polCfg.AllowedCLIDelegates,
-		StoreRecords:         recMap,
+		DotEnv:                dotEnv,
+		CommercialMode:        polCfg.CommercialModeEnabled(),
+		AllowUserCLIDelegate:  polCfg.UserCLIDelegateEnabled(),
+		AllowedCLIDelegates:   polCfg.AllowedCLIDelegates,
+		RequirePaidAPIBilling: polCfg.RequirePaidAPIBilling,
+		RequireZDR:            polCfg.RequireZDR,
+		ProvenancePolicy:      polCfg.Provenance,
+		StoreRecords:          recMap,
 		Now:                  a.now(),
 		NowFunc:              a.now,
 		SpendState: func(c context.Context, provID string) (providers.MeteredSpendState, error) {
