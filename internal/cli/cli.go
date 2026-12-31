@@ -170,7 +170,7 @@ Usage:
   %s cartridge install <archive.cartridge.tar.gz|.cartridge.enc> [--dest ~/.config/%s/cartridges] [--force] [--no-embed]
   %s cartridge <sockets|train> ... [--promote] [--dry-run]
   %s cache search "<query>" [--tag <capability_tag>] [--limit <n>] [--include-flagged] [--no-embed]
-  %s db <stats|executions|recipes|show <id>|query "<SELECT...>"|exec --writable [--yes] "<SQL>"> [--db <file>] [--config-dir <dir>] [--json]
+  %s db <stats|executions|recipes|show|query|exec|backup|clone|use|current|list|restore> [--db <file>] [--config-dir <dir>] [--json]
   %s tokenize --model <tag> [--file <path> | "<text>"] [--verify-oracle] [--config-dir <dir>]
   %s prune --work-dir <dir> [--prompt "<task>"] [--budget 8192] [--json] [--config-dir <dir>]
   %s run --tag <capability_tag> (--prompt "<task>" | --prompt-file <file> | --event-file <alert.json>) [--ci] [--output text|json|sarif|junit] [--report-out <file>] [--diff-out <file.patch>] [--facts <infra.json>] [--emit-facts <infra.json>] [--constraints <budget.yaml>] [--shell off|readonly|sandbox|prompt|auto] [--mode shadow|apply] [--auto-approve-verified] [--verify --work-dir <dir>]
@@ -208,11 +208,13 @@ Base Cartridges (24 Apache-2.0):
 type globalOpts struct {
 	configDir string
 	envFile   string
+	dbPath    string
 }
 
 func bindGlobalFlags(fs *flag.FlagSet, g *globalOpts) {
 	fs.StringVar(&g.configDir, "config-dir", "", "Override config directory (default: $"+brand.HomeEnvVar+" or ~/.config/"+brand.AppName+")")
 	fs.StringVar(&g.envFile, "env-file", "", "Optional .env override for API keys (default: ~/.config/"+brand.AppName+"/.env, plus optional ./.env)")
+	fs.StringVar(&g.dbPath, "db-path", "", "Override SQLite store.db path for local experiments (or set $"+brand.DBPathEnvVar+" / `"+brand.AppName+" db use`)")
 }
 
 func loadRuntimeDotEnv(cfgDir string, explicitEnvFile string, allowHomeKeyFiles bool) (map[string]string, error) {
@@ -2707,7 +2709,11 @@ func (a *App) openRuntime(ctx context.Context, g globalOpts) (*runtimeEnv, error
 	}
 	provPath := filepath.Join(cfgDir, brand.DefaultProvidersFileName)
 	polPath := filepath.Join(cfgDir, brand.DefaultPolicyFileName)
-	dbPath := filepath.Join(cfgDir, brand.DefaultDBFileName)
+	dbTarget, err := resolveRuntimeDBPath(cfgDir, g.dbPath)
+	if err != nil {
+		return nil, err
+	}
+	dbPath := dbTarget.Path
 
 	if _, err := os.Stat(provPath); errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("workspace not initialized (%s missing); run `%s init` first", provPath, brand.AppName)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -249,5 +250,143 @@ func TestGaltDBWritableOptInAndTriggerEnforcement(t *testing.T) {
 	_, _, missingErr := runCLIForDBTest("", false, "db", "stats", "--db", missingPath)
 	if !errors.Is(missingErr, store.ErrNotFound) {
 		t.Fatalf("expected store.ErrNotFound on missing DB, got %v", missingErr)
+	}
+}
+
+func TestGaltDBCloneExperimentSwitchBackupAndRestore(t *testing.T) {
+	cfgDir := t.TempDir()
+
+	// Initialize a full config-dir workspace (`providers.yaml`, `policy.yaml`, `store.db`).
+	if _, _, err := runCLIForDBTest("", false, "init", "--config-dir", cfgDir, "--no-seed"); err != nil {
+		t.Fatalf("galt init: %v", err)
+	}
+
+	defaultDB := filepath.Join(cfgDir, "store.db")
+	st, err := store.Open(context.Background(), store.Config{Path: defaultDB})
+	if err != nil {
+		t.Fatalf("open initialized store.db: %v", err)
+	}
+	origRecID, err := st.UpsertRecipe(context.Background(), store.Recipe{
+		ID:              "rec-baseline-001",
+		Title:           "Baseline mutex pattern",
+		Intent:          "Protect shared map access",
+		CapabilityTag:   "lang:go",
+		LangStack:       "go",
+		SolutionPattern: "mu.Lock(); defer mu.Unlock()",
+		OriginProvider:  "ollama_local",
+		OriginModel:     "qwen3.5:9b",
+		VerifyStatus:    provenance.VerifyPassed,
+		SourceLicense:   provenance.LicenseApache2,
+		Trainable:       true,
+		Status:          store.RecipeStatusActive,
+	}, nil)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("UpsertRecipe baseline: %v", err)
+	}
+	_ = st.Close()
+
+	// 1. Create a timestamped 0600 backup (`galt db backup`).
+	backupOut, _, err := runCLIForDBTest("", false, "db", "backup", "--config-dir", cfgDir, "--json")
+	if err != nil {
+		t.Fatalf("db backup: %v", err)
+	}
+	var backupSnap store.SnapshotResult
+	if err := json.Unmarshal([]byte(backupOut), &backupSnap); err != nil {
+		t.Fatalf("unmarshal backup json: %v", err)
+	}
+	backupPath := filepath.Join(cfgDir, "backups", "store-20261231-200000Z.db")
+	bInfo, err := os.Stat(backupPath)
+	if err != nil || bInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("backup file %q stat err=%v mode=%04o (want 0600)", backupPath, err, bInfo.Mode().Perm())
+	}
+
+	// 2. Clone into an experiment DB and activate immediately (`galt db clone exp-fields --use`).
+	if _, _, err := runCLIForDBTest("", false, "db", "clone", "exp-fields", "--use", "--config-dir", cfgDir); err != nil {
+		t.Fatalf("db clone --use: %v", err)
+	}
+	expDB := filepath.Join(cfgDir, "dbs", "exp-fields.db")
+	eInfo, err := os.Stat(expDB)
+	if err != nil || eInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expDB %q stat err=%v mode=%04o (want 0600)", expDB, err, eInfo.Mode().Perm())
+	}
+
+	curOut, _, err := runCLIForDBTest("", false, "db", "current", "--config-dir", cfgDir, "--json")
+	if err != nil {
+		t.Fatalf("db current: %v", err)
+	}
+	if !strings.Contains(curOut, `"source": "active_db"`) || !strings.Contains(curOut, `"is_custom": true`) {
+		t.Fatalf("expected active_db custom status, got:\n%s", curOut)
+	}
+
+	// `galt version --json` also reflects active_db source.
+	verOut, _, err := runCLIForDBTest("", false, "version", "--config-dir", cfgDir, "--json")
+	if err != nil || !strings.Contains(verOut, `"store_db_source": "active_db"`) {
+		t.Fatalf("expected store_db_source=active_db in version --json (err=%v):\n%s", err, verOut)
+	}
+
+	// 3. Experiment freely on the active clone (add a custom experimental column + edit recipe title)
+	// while keeping canonical default store.db 100% untouched!
+	if _, _, err := runCLIForDBTest("", false, "db", "exec", "--writable", "--yes", "--config-dir", cfgDir,
+		"ALTER TABLE recipes ADD COLUMN exp_score_weight REAL NOT NULL DEFAULT 2.25; UPDATE recipes SET title = 'EXPERIMENT_BOOSTED_MUTEX' WHERE id = '"+origRecID+"'"); err != nil {
+		t.Fatalf("experiment ALTER/UPDATE on clone failed: %v", err)
+	}
+
+	// Standard runtime commands (`galt cache search --no-embed`) automatically read from the active experiment DB!
+	cacheExpOut, _, err := runCLIForDBTest("", false, "cache", "search", "mutex", "--no-embed", "--config-dir", cfgDir)
+	if err != nil {
+		t.Fatalf("cache search on active experiment DB: %v", err)
+	}
+	if !strings.Contains(cacheExpOut, "EXPERIMENT_BOOSTED_MUTEX") {
+		t.Fatalf("expected runtime cache search to use active experiment DB, got:\n%s", cacheExpOut)
+	}
+
+	// Explicit `--db-path` flag overrides `active_db` on runtime commands (pointing straight back at defaultDB).
+	cacheFlagOut, _, err := runCLIForDBTest("", false, "cache", "search", "mutex", "--no-embed", "--config-dir", cfgDir, "--db-path", defaultDB)
+	if err != nil {
+		t.Fatalf("cache search with --db-path override: %v", err)
+	}
+	if !strings.Contains(cacheFlagOut, "Baseline mutex pattern") || strings.Contains(cacheFlagOut, "EXPERIMENT_BOOSTED_MUTEX") {
+		t.Fatalf("expected --db-path defaultDB to remain untouched baseline, got:\n%s", cacheFlagOut)
+	}
+
+	// `$GALT_DB_PATH` env var overrides `active_db`.
+	t.Setenv("GALT_DB_PATH", defaultDB)
+	envCurOut, _, err := runCLIForDBTest("", false, "db", "current", "--config-dir", cfgDir, "--json")
+	if err != nil || !strings.Contains(envCurOut, `"source": "env:GALT_DB_PATH"`) {
+		t.Fatalf("expected env:GALT_DB_PATH precedence, got (err=%v):\n%s", err, envCurOut)
+	}
+	t.Setenv("GALT_DB_PATH", "")
+
+	// 4. `galt db list --json` catalogs default, experiment, and backup DBs.
+	listOut, _, err := runCLIForDBTest("", false, "db", "list", "--config-dir", cfgDir, "--json")
+	if err != nil {
+		t.Fatalf("db list: %v", err)
+	}
+	if !strings.Contains(listOut, `"name": "exp-fields"`) || !strings.Contains(listOut, `"role": "backup"`) {
+		t.Fatalf("expected experiment and backup entries in db list:\n%s", listOut)
+	}
+
+	// 5. Switch back to default (`galt db use default`) and verify default store.db never saw the experimental column or title change.
+	if _, _, err := runCLIForDBTest("", false, "db", "use", "default", "--config-dir", cfgDir); err != nil {
+		t.Fatalf("db use default: %v", err)
+	}
+	cacheDefaultOut, _, err := runCLIForDBTest("", false, "cache", "search", "mutex", "--no-embed", "--config-dir", cfgDir)
+	if err != nil || !strings.Contains(cacheDefaultOut, "Baseline mutex pattern") {
+		t.Fatalf("expected untouched baseline after switching back to default (err=%v):\n%s", err, cacheDefaultOut)
+	}
+
+	// 6. Promote/restore from `exp-fields` into default `store.db` (`galt db restore exp-fields --yes`),
+	// verifying an automatic `pre-restore-*.db` safety backup is saved first!
+	restoreOut, _, err := runCLIForDBTest("", false, "db", "restore", "exp-fields", "--yes", "--config-dir", cfgDir, "--json")
+	if err != nil {
+		t.Fatalf("db restore exp-fields: %v", err)
+	}
+	if !strings.Contains(restoreOut, "pre-restore-") {
+		t.Fatalf("expected automatic pre-restore safety backup path in restore output:\n%s", restoreOut)
+	}
+	cachePromotedOut, _, err := runCLIForDBTest("", false, "cache", "search", "mutex", "--no-embed", "--config-dir", cfgDir)
+	if err != nil || !strings.Contains(cachePromotedOut, "EXPERIMENT_BOOSTED_MUTEX") {
+		t.Fatalf("expected default store.db to reflect promoted experiment after restore (err=%v):\n%s", err, cachePromotedOut)
 	}
 }

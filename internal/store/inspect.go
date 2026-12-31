@@ -85,6 +85,14 @@ type SQLWriteResult struct {
 	RowsAffected int64 `json:"rows_affected"`
 }
 
+// SnapshotResult summarizes a WAL-consistent online SQLite backup/clone operation.
+type SnapshotResult struct {
+	SourcePath      string `json:"source_path"`
+	DestinationPath string `json:"destination_path"`
+	SizeBytes       int64  `json:"size_bytes"`
+	SchemaVersion   int    `json:"schema_version"`
+}
+
 func validateExistingDBFile(dbPath string) (string, os.FileInfo, error) {
 	trimmed := strings.TrimSpace(dbPath)
 	if trimmed == "" {
@@ -844,3 +852,114 @@ func RunWritableSQL(ctx context.Context, dbPath string, statement string) (SQLWr
 	}
 	return SQLWriteResult{RowsAffected: affected}, nil
 }
+
+// SnapshotDatabase creates a crash-consistent, WAL-inclusive, single-file 0600
+// snapshot of srcDBPath at dstDBPath using SQLite's online `VACUUM INTO` engine
+// into a same-filesystem 0700 staging directory followed by atomic rename(2).
+// Unlike raw file copying, `VACUUM INTO` captures uncheckpointed `-wal` frames
+// safely while keeping srcDBPath opened strictly read-only (`mode=ro`).
+func SnapshotDatabase(ctx context.Context, srcDBPath string, dstDBPath string, forceOverwrite bool) (SnapshotResult, error) {
+	absSrc, _, err := validateExistingDBFile(srcDBPath)
+	if err != nil {
+		return SnapshotResult{}, err
+	}
+	trimmedDst := strings.TrimSpace(dstDBPath)
+	if trimmedDst == "" {
+		return SnapshotResult{}, errors.New("store: destination database path is empty")
+	}
+	if strings.ContainsRune(trimmedDst, '\x00') {
+		return SnapshotResult{}, errors.New("store: destination path contains invalid NUL byte")
+	}
+	absDst, err := filepath.Abs(trimmedDst)
+	if err != nil {
+		return SnapshotResult{}, fmt.Errorf("resolve destination path %q: %w", trimmedDst, err)
+	}
+	if absSrc == absDst {
+		return SnapshotResult{}, fmt.Errorf("store: source and destination database paths are identical (%s)", absSrc)
+	}
+
+	if fi, statErr := os.Lstat(absDst); statErr == nil {
+		if fi.IsDir() {
+			return SnapshotResult{}, fmt.Errorf("store: destination %q is a directory", absDst)
+		}
+		if !forceOverwrite {
+			return SnapshotResult{}, fmt.Errorf("store: destination %q already exists (pass --force to overwrite)", absDst)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return SnapshotResult{}, fmt.Errorf("stat destination %q: %w", absDst, statErr)
+	}
+
+	dstDir := filepath.Dir(absDst)
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return SnapshotResult{}, fmt.Errorf("create destination directory %q: %w", dstDir, err)
+	}
+
+	// Open source DB strictly read-only (`mode=ro`) without `query_only=ON` so
+	// SQLite permits `VACUUM INTO` to write the external snapshot file while VFS
+	// hard-prevents any write to absSrc.
+	srcDSN := buildFileURI(absSrc, []string{
+		"mode=ro",
+		"_pragma=busy_timeout(5000)",
+	})
+	srcDB, err := sql.Open("sqlite3", srcDSN)
+	if err != nil {
+		return SnapshotResult{}, fmt.Errorf("open source sqlite %q: %w", absSrc, err)
+	}
+	defer srcDB.Close()
+	srcDB.SetMaxOpenConns(1)
+	srcDB.SetMaxIdleConns(0)
+
+	tmpDir, err := os.MkdirTemp(dstDir, ".galt-db-snap-*")
+	if err != nil {
+		return SnapshotResult{}, fmt.Errorf("create snapshot staging dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	_ = os.Chmod(tmpDir, 0o700)
+
+	stagedPath := filepath.Join(tmpDir, "snapshot.db")
+	escapedStaged := strings.ReplaceAll(filepath.ToSlash(stagedPath), "'", "''")
+	if _, err := srcDB.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escapedStaged)); err != nil {
+		return SnapshotResult{}, fmt.Errorf("snapshot sqlite via VACUUM INTO: %w", err)
+	}
+	_ = srcDB.Close()
+
+	if err := os.Chmod(stagedPath, 0o600); err != nil {
+		return SnapshotResult{}, fmt.Errorf("chmod 0600 snapshot: %w", err)
+	}
+	if f, oErr := os.Open(stagedPath); oErr == nil {
+		_ = f.Sync()
+		_ = f.Close()
+	}
+
+	probe := ProbeSchemaReadOnly(ctx, stagedPath)
+	if probe.Status == DBStatusUnreadable || probe.Status == DBStatusEmpty {
+		return SnapshotResult{}, fmt.Errorf("verify snapshot %q failed (status=%s)", stagedPath, probe.Status)
+	}
+	schemaVer := 0
+	if probe.SchemaVersion != nil {
+		schemaVer = *probe.SchemaVersion
+	}
+
+	// If overwriting an existing DB, remove any stale -wal / -shm sidecars so the
+	// newly restored single-file snapshot is never replayed against old WAL frames.
+	if forceOverwrite {
+		_ = os.Remove(absDst + "-wal")
+		_ = os.Remove(absDst + "-shm")
+	}
+
+	if err := os.Rename(stagedPath, absDst); err != nil {
+		return SnapshotResult{}, fmt.Errorf("atomic rename snapshot to %q: %w", absDst, err)
+	}
+	fi, err := os.Stat(absDst)
+	if err != nil {
+		return SnapshotResult{}, fmt.Errorf("stat committed snapshot %q: %w", absDst, err)
+	}
+
+	return SnapshotResult{
+		SourcePath:      absSrc,
+		DestinationPath: absDst,
+		SizeBytes:       fi.Size(),
+		SchemaVersion:   schemaVer,
+	}, nil
+}
+

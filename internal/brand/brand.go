@@ -112,6 +112,18 @@ const (
 	// DefaultDBFileName is the SQLite store filename inside the config directory.
 	DefaultDBFileName = "store.db"
 
+	// DBPathEnvVar overrides the active SQLite database path for the current process/shell.
+	DBPathEnvVar = "GALT_DB_PATH"
+
+	// ActiveDBPointerFileName persists an operator-selected custom/experimental DB path inside ~/.config/galt.
+	ActiveDBPointerFileName = "active_db"
+
+	// DefaultDBProfilesSubdir stores named experimental database clones (`galt db clone <name>`).
+	DefaultDBProfilesSubdir = "dbs"
+
+	// DefaultDBBackupsSubdir stores WAL-consistent timestamped backups (`galt db backup` / pre-restore snapshots).
+	DefaultDBBackupsSubdir = "backups"
+
 	// DefaultProvidersFileName is the provider registry filename inside the config directory.
 	DefaultProvidersFileName = "providers.yaml"
 
