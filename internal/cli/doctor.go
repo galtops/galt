@@ -116,7 +116,15 @@ func (a *App) runDoctor(ctx context.Context, args []string) error {
 	}
 
 	// 2. SQLite store read-only probe (zero side effects)
-	dbPath := filepath.Join(cfgDir, brand.DefaultDBFileName)
+	dbTarget, dbResolveErr := resolveRuntimeDBPath(cfgDir, g.dbPath)
+	dbPath := dbTarget.Path
+	if dbResolveErr != nil {
+		dbPath = filepath.Join(cfgDir, brand.DefaultDBFileName)
+	}
+	dbLabelSuffix := ""
+	if dbTarget.IsCustom {
+		dbLabelSuffix = fmt.Sprintf(", active_db=%s via %s", brand.RedactHomePath(dbPath), dbTarget.Source)
+	}
 	probe := store.ProbeSchemaReadOnly(ctx, dbPath)
 	switch probe.Status {
 	case "ok":
@@ -125,9 +133,9 @@ func (a *App) runDoctor(ctx context.Context, args []string) error {
 			ver = *probe.SchemaVersion
 		}
 		if ver < probe.BinarySchemaVersion {
-			addCheck("sqlite_store", "ok", fmt.Sprintf("schema v%d ready (auto-migrates to v%d on next write)", ver, probe.BinarySchemaVersion))
+			addCheck("sqlite_store", "ok", fmt.Sprintf("schema v%d ready (auto-migrates to v%d on next write%s)", ver, probe.BinarySchemaVersion, dbLabelSuffix))
 		} else {
-			addCheck("sqlite_store", "ok", fmt.Sprintf("schema v%d (zero-CGO WASM SQLite %s + sqlite-vec %s)", ver, store.SQLiteEngineVersion, store.SQLiteVecVersion))
+			addCheck("sqlite_store", "ok", fmt.Sprintf("schema v%d (zero-CGO WASM SQLite %s + sqlite-vec %s%s)", ver, store.SQLiteEngineVersion, store.SQLiteVecVersion, dbLabelSuffix))
 		}
 	case store.DBStatusForwardSkew:
 		ver := 0

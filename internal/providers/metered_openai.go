@@ -58,12 +58,21 @@ type SpendReconcileFunc func(ctx context.Context, providerID string, reservedMon
 // (OpenAI/Grok/DeepSeek/OpenRouter, native Anthropic Claude Messages API, or
 // native Google Gemini API) with hard monthly USD caps.
 type MeteredOpenAIConfig struct {
-	ID                 string
-	BYOK               bool // True when user supplies their own vendor API key (monthly_cap_usd=0 means uncapped BYOK; >0 means optional user safety cap)
-	APIFormat          string
-	TOSClass           provenance.TOSClass
-	Enabled            bool
-	BaseURL            string
+	ID                     string
+	BYOK                   bool // True when user supplies their own vendor API key (monthly_cap_usd=0 means uncapped BYOK; >0 means optional user safety cap)
+	APIFormat              string
+	TOSClass               provenance.TOSClass
+	OriginClass            provenance.OriginClass
+	BillingTier            string
+	PrivacyTier            provenance.BillingPrivacyTier
+	CommercialMode         bool
+	RequirePaidBilling     bool
+	RequireZDR             bool
+	OpenRouterTrainingLane bool
+	OpenRouterPrefs        *OpenRouterProviderPrefs
+	ProvenancePolicy       provenance.Policy
+	Enabled                bool
+	BaseURL                string
 	APIKey             string
 	APIKeyEnv          string
 	DefaultModel       string
@@ -167,42 +176,58 @@ func NewMeteredOpenAIClient(cfg MeteredOpenAIConfig) (*MeteredOpenAIClient, erro
 	switch apiFormat {
 	case APIFormatAnthropicMessages:
 		up, err = NewAnthropicMessagesClient(AnthropicMessagesConfig{
-			ID:           cfg.ID,
-			Kind:         provenance.KindMeteredAPI,
-			TOSClass:     cfg.TOSClass,
-			Enabled:      true,
-			BaseURL:      base,
-			APIKey:       cfg.APIKey,
-			APIKeyEnv:    cfg.APIKeyEnv,
-			DefaultModel: defModel,
-			Headers:      cfg.Headers,
-			HTTPClient:   cfg.HTTPClient,
+			ID:                 cfg.ID,
+			Kind:               provenance.KindMeteredAPI,
+			TOSClass:           cfg.TOSClass,
+			BillingTier:        cfg.BillingTier,
+			PrivacyTier:        cfg.PrivacyTier,
+			CommercialMode:     cfg.CommercialMode,
+			RequirePaidBilling: cfg.RequirePaidBilling,
+			RequireZDR:         cfg.RequireZDR,
+			Enabled:            true,
+			BaseURL:            base,
+			APIKey:             cfg.APIKey,
+			APIKeyEnv:          cfg.APIKeyEnv,
+			DefaultModel:       defModel,
+			Headers:            cfg.Headers,
+			HTTPClient:         cfg.HTTPClient,
 		})
 	case APIFormatGoogleGemini:
 		up, err = NewGoogleGeminiClient(GoogleGeminiConfig{
-			ID:           cfg.ID,
-			Kind:         provenance.KindMeteredAPI,
-			TOSClass:     cfg.TOSClass,
-			Enabled:      true,
-			BaseURL:      base,
-			APIKey:       cfg.APIKey,
-			APIKeyEnv:    cfg.APIKeyEnv,
-			DefaultModel: defModel,
-			Headers:      cfg.Headers,
-			HTTPClient:   cfg.HTTPClient,
+			ID:                 cfg.ID,
+			Kind:               provenance.KindMeteredAPI,
+			TOSClass:           cfg.TOSClass,
+			BillingTier:        cfg.BillingTier,
+			PrivacyTier:        cfg.PrivacyTier,
+			CommercialMode:     cfg.CommercialMode,
+			RequirePaidBilling: cfg.RequirePaidBilling,
+			RequireZDR:         cfg.RequireZDR,
+			Enabled:            true,
+			BaseURL:            base,
+			APIKey:             cfg.APIKey,
+			APIKeyEnv:          cfg.APIKeyEnv,
+			DefaultModel:       defModel,
+			Headers:            cfg.Headers,
+			HTTPClient:         cfg.HTTPClient,
 		})
 	default:
 		up, err = NewOpenAICompatClient(OpenAICompatConfig{
-			ID:           cfg.ID,
-			Kind:         provenance.KindMeteredAPI,
-			TOSClass:     cfg.TOSClass,
-			Enabled:      true, // Dynamic enabled state is enforced by MeteredOpenAIClient before delegating
-			BaseURL:      base,
-			APIKey:       cfg.APIKey,
-			APIKeyEnv:    cfg.APIKeyEnv,
-			DefaultModel: defModel,
-			Headers:      cfg.Headers,
-			HTTPClient:   cfg.HTTPClient,
+			ID:                     cfg.ID,
+			Kind:                   provenance.KindMeteredAPI,
+			TOSClass:               cfg.TOSClass,
+			OriginClass:            cfg.OriginClass,
+			PrivacyTier:            cfg.PrivacyTier,
+			RequireZDR:             cfg.RequireZDR,
+			OpenRouterTrainingLane: cfg.OpenRouterTrainingLane,
+			OpenRouterPrefs:        cfg.OpenRouterPrefs,
+			ProvenancePolicy:       cfg.ProvenancePolicy,
+			Enabled:                true, // Dynamic enabled state is enforced by MeteredOpenAIClient before delegating
+			BaseURL:                base,
+			APIKey:                 cfg.APIKey,
+			APIKeyEnv:              cfg.APIKeyEnv,
+			DefaultModel:           defModel,
+			Headers:                cfg.Headers,
+			HTTPClient:             cfg.HTTPClient,
 		})
 	}
 	if err != nil {

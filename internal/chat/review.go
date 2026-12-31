@@ -167,7 +167,30 @@ func (s *Session) runReviewAndRefine(ctx context.Context, mode string, modelOver
 
 	s.stats.ReviewsRun++
 	s.addUsage(revRes.Attempt.Usage)
-	s.recordHistoryLineage(revRes.Attempt.Execution)
+	reviewerNotJudgeEligible := !revRes.Attempt.Execution.TrainingJudgeEligible ||
+		revRes.Attempt.Execution.ProprietaryLineage ||
+		revRes.Attempt.Execution.TOSClass == provenance.TOSProprietary
+	taintCausalSteering := func() {
+		s.recordHistoryLineage(revRes.Attempt.Execution)
+		if reviewerNotJudgeEligible {
+			s.sessionTainted = true
+			if id := strings.TrimSpace(revRes.Attempt.Execution.ID); id != "" {
+				s.taintedExecutionID = id
+			}
+		}
+	}
+	if revRes.Verdict != router.ReviewVerdictPass {
+		taintCausalSteering()
+	} else if s.rt.Policy() != nil && s.rt.Policy().Provenance.StrictJudgeIsolation && reviewerNotJudgeEligible {
+		if lastID := strings.TrimSpace(s.lastTurn.attempt.Execution.ID); lastID != "" {
+			if mErr := s.rt.Store().MarkExecutionJudgeTainted(ctx, lastID); mErr == nil {
+				s.lastTurn.attempt.Execution.JudgeTainted = true
+				s.lastTurn.attempt.Execution.Trainable = false
+				s.lastTurn.attempt.Execution.TrainingEligible = false
+				s.lastTurn.attempt.Execution.TrainingJudgeEligible = false
+			}
+		}
+	}
 
 	fmt.Fprintf(
 		s.stderr,
@@ -239,6 +262,10 @@ func (s *Session) runReviewAndRefine(ctx context.Context, mode string, modelOver
 		case agent.HumanActionEscalate:
 			return s.executeReviewEscalationTakeover(ctx, origTask, revRes)
 		case agent.HumanActionCheckpoint:
+			cpParentID := lastAttempt.Execution.ID
+			if reviewerNotJudgeEligible && strings.TrimSpace(revRes.Attempt.Execution.ID) != "" {
+				cpParentID = revRes.Attempt.Execution.ID
+			}
 			saved, path, sErr := router.SaveHumanCheckpoint(s.escalationsDir, router.HumanEscalationCheckpoint{
 				Trigger:             router.HumanTriggerReviewHuman,
 				CapabilityTag:       s.tag,
@@ -253,7 +280,7 @@ func (s *Session) runReviewAndRefine(ctx context.Context, mode string, modelOver
 				ReviewMode:          mode,
 				RunVerification:     s.runVerification,
 				BypassMeteredShield: s.bypassMeteredShield,
-				ParentExecutionID:   lastAttempt.Execution.ID,
+				ParentExecutionID:   cpParentID,
 				Question:            hq,
 				WorkerOutput:        lastAttempt.OutputText,
 				ModifiedFiles:       lastAttempt.ModifiedFiles,

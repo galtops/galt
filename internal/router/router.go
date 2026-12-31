@@ -1154,6 +1154,11 @@ func (r *Router) executeAttempt(
 ) (AttemptSummary, error) {
 	var outText string
 	var resolvedModel string
+	var respRequestedModel string
+	var respServedVersion string
+	var respOriginClass provenance.OriginClass
+	var respPrivacyTier provenance.BillingPrivacyTier
+	var respORTrainingVerified bool
 	var usage providers.TokenUsage
 	var latencyMS int64
 	var agentTurns int
@@ -1231,8 +1236,10 @@ func (r *Router) executeAttempt(
 
 		var res providers.DelegationResult
 		var err error
+		spec, hasSpec := r.reg.Spec(prov.ID)
+		isAgy := hasSpec && spec.IsAgyCLI()
 		if req.ShadowOverlay != nil && strings.TrimSpace(req.WorkDir) != "" {
-			if spec, hasSpec := r.reg.Spec(prov.ID); hasSpec && spec.EffectiveAPIFormat() == providers.APIFormatCursorCloudAgents {
+			if hasSpec && spec.EffectiveAPIFormat() == providers.APIFormatCursorCloudAgents {
 				return AttemptSummary{}, fmt.Errorf("router: provider %q (cursor_cloud_agents) runs against a remote GitHub repository and cannot stage local shadow edits (--mode apply required)", prov.ID)
 			}
 			res, modifiedFiles, err = delegateInShadowSandbox(ctx, del, providers.TaskBrief{
@@ -1242,6 +1249,18 @@ func (r *Router) executeAttempt(
 				WorkDir:        req.WorkDir,
 				Timeout:        req.DelegationTimeout,
 			}, req.ShadowOverlay)
+		} else if isAgy && strings.TrimSpace(req.WorkDir) != "" {
+			// Enforce confidential/secret file isolation before passing --add-dir to consumer
+			// `agy -p`: clone into an ephemeral staging dir excluding `.env`, `kubeconfig`,
+			// `*.key`, `*.pem`, `.aws/credentials`, etc., and flush only contained regular edits.
+			res, modifiedFiles, err = delegateInSecretFilteredStage(ctx, del, providers.TaskBrief{
+				SystemGuidance: cart.SystemPrompt,
+				TaskPrompt:     delegatorPrompt,
+				RecipeHints:    hints,
+				WorkDir:        req.WorkDir,
+				Timeout:        req.DelegationTimeout,
+				AllowShell:     req.ShellMode == agent.ShellModeAuto && !req.ReadOnlyTools,
+			})
 		} else {
 			res, err = del.DelegateTask(ctx, providers.TaskBrief{
 				SystemGuidance: cart.SystemPrompt,
@@ -1257,6 +1276,10 @@ func (r *Router) executeAttempt(
 			if mName == "" {
 				mName = model
 			}
+			servedVer := strings.TrimSpace(res.DownstreamModel)
+			if servedVer == "" {
+				servedVer = mName
+			}
 			var partial AttemptSummary
 			recCtx, cancelRec := detachedRecordCtx(ctx)
 			rec, recErr := r.st.RecordExecution(recCtx, store.ExecutionRecord{
@@ -1267,6 +1290,10 @@ func (r *Router) executeAttempt(
 				CapabilityTag:         cart.CapabilityTag(),
 				ProviderID:            prov.ID,
 				ModelName:             mName,
+				RequestedModel:        model,
+				ServedModelVersion:    servedVer,
+				OriginClass:           res.OriginClass,
+				BillingPrivacyTier:    res.BillingPrivacyTier,
 				RecipeIDs:             hintIDs,
 				PromptTokens:          res.Usage.PromptTokens,
 				OutputTokens:          res.Usage.OutputTokens,
@@ -1296,6 +1323,10 @@ func (r *Router) executeAttempt(
 		}
 		outText = res.Text
 		resolvedModel = res.Model
+		respRequestedModel = model
+		respServedVersion = firstNonEmpty(strings.TrimSpace(res.DownstreamModel), strings.TrimSpace(res.Model))
+		respOriginClass = res.OriginClass
+		respPrivacyTier = res.BillingPrivacyTier
 		usage = res.Usage
 		latencyMS = res.LatencyMS
 	} else if prov.Kind == provenance.KindLocal || prov.Kind == provenance.KindMeteredAPI {
@@ -1427,26 +1458,31 @@ func (r *Router) executeAttempt(
 					}
 					recCtx, cancelRec := detachedRecordCtx(ctx)
 					rec, recErr := r.st.RecordExecution(recCtx, store.ExecutionRecord{
-						ParentExecutionID:     parentExecID,
-						ProprietaryLineage:    req.ForceProprietaryTaint,
-						ProjectName:           r.projectName,
-						TaskTier:              tier,
-						CapabilityTag:         cart.CapabilityTag(),
-						ProviderID:            prov.ID,
-						ModelName:             mName,
-						RecipeIDs:             hintIDs,
-						PromptTokens:          loopRes.TotalUsage.PromptTokens,
-						OutputTokens:          loopRes.TotalUsage.OutputTokens,
-						CachedTokens:          loopRes.TotalUsage.CachedTokens,
-						EstCostUSD:            loopRes.TotalUsage.EstCostUSD,
-						SpendAlreadyCommitted: loopRes.TotalUsage.SpendCommitted,
-						VerifyStatus:          provenance.VerifyNotRun,
-						SourceLicense:         cart.Manifest.Provenance.SourceLicense,
-						Trainable:             false,
-						LatencyMS:             loopRes.TotalLatencyMS,
-						PromptText:            req.Prompt,
-						FailureExcerpt:        trimRouterExcerpt(err.Error(), 500),
-						CreatedAt:             r.nowFunc().UTC(),
+						ParentExecutionID:          parentExecID,
+						ProprietaryLineage:         req.ForceProprietaryTaint,
+						ProjectName:                r.projectName,
+						TaskTier:                   tier,
+						CapabilityTag:              cart.CapabilityTag(),
+						ProviderID:                 prov.ID,
+						ModelName:                  mName,
+						RequestedModel:             firstNonEmpty(loopRes.RequestedModel, model),
+						ServedModelVersion:         firstNonEmpty(loopRes.ServedModelVersion, mName),
+						OriginClass:                loopRes.OriginClass,
+						BillingPrivacyTier:         loopRes.BillingPrivacyTier,
+						OpenRouterTrainingVerified: loopRes.OpenRouterTrainingVerified,
+						RecipeIDs:                  hintIDs,
+						PromptTokens:               loopRes.TotalUsage.PromptTokens,
+						OutputTokens:               loopRes.TotalUsage.OutputTokens,
+						CachedTokens:               loopRes.TotalUsage.CachedTokens,
+						EstCostUSD:                 loopRes.TotalUsage.EstCostUSD,
+						SpendAlreadyCommitted:      loopRes.TotalUsage.SpendCommitted,
+						VerifyStatus:               provenance.VerifyNotRun,
+						SourceLicense:              cart.Manifest.Provenance.SourceLicense,
+						Trainable:                  false,
+						LatencyMS:                  loopRes.TotalLatencyMS,
+						PromptText:                 req.Prompt,
+						FailureExcerpt:             trimRouterExcerpt(err.Error(), 500),
+						CreatedAt:                  r.nowFunc().UTC(),
 					})
 					cancelRec()
 					if recErr != nil && loopRes.TotalUsage.EstCostUSD > 0 {
@@ -1480,6 +1516,11 @@ func (r *Router) executeAttempt(
 			}
 			outText = loopRes.FinalText
 			resolvedModel = loopRes.ResolvedModel
+			respRequestedModel = firstNonEmpty(loopRes.RequestedModel, model)
+			respServedVersion = firstNonEmpty(loopRes.ServedModelVersion, loopRes.ResolvedModel)
+			respOriginClass = loopRes.OriginClass
+			respPrivacyTier = loopRes.BillingPrivacyTier
+			respORTrainingVerified = loopRes.OpenRouterTrainingVerified
 			usage = loopRes.TotalUsage
 			latencyMS = loopRes.TotalLatencyMS
 			agentTurns = len(loopRes.Turns)
@@ -1524,26 +1565,31 @@ func (r *Router) executeAttempt(
 						mName = model
 					}
 					rec, recErr := r.st.RecordExecution(ctx, store.ExecutionRecord{
-						ParentExecutionID:     parentExecID,
-						ProprietaryLineage:    req.ForceProprietaryTaint,
-						ProjectName:           r.projectName,
-						TaskTier:              tier,
-						CapabilityTag:         cart.CapabilityTag(),
-						ProviderID:            prov.ID,
-						ModelName:             mName,
-						RecipeIDs:             hintIDs,
-						PromptTokens:          resp.Usage.PromptTokens,
-						OutputTokens:          resp.Usage.OutputTokens,
-						CachedTokens:          resp.Usage.CachedTokens,
-						EstCostUSD:            resp.Usage.EstCostUSD,
-						SpendAlreadyCommitted: resp.Usage.SpendCommitted,
-						VerifyStatus:          provenance.VerifyNotRun,
-						SourceLicense:         cart.Manifest.Provenance.SourceLicense,
-						Trainable:             false,
-						LatencyMS:             resp.LatencyMS,
-						PromptText:            req.Prompt,
-						FailureExcerpt:        trimRouterExcerpt(err.Error(), 500),
-						CreatedAt:             r.nowFunc().UTC(),
+						ParentExecutionID:          parentExecID,
+						ProprietaryLineage:         req.ForceProprietaryTaint,
+						ProjectName:                r.projectName,
+						TaskTier:                   tier,
+						CapabilityTag:              cart.CapabilityTag(),
+						ProviderID:                 prov.ID,
+						ModelName:                  mName,
+						RequestedModel:             firstNonEmpty(resp.RequestedModel, model),
+						ServedModelVersion:         firstNonEmpty(resp.ServedModelVersion, mName),
+						OriginClass:                resp.OriginClass,
+						BillingPrivacyTier:         resp.BillingPrivacyTier,
+						OpenRouterTrainingVerified: resp.OpenRouterTrainingVerified,
+						RecipeIDs:                  hintIDs,
+						PromptTokens:               resp.Usage.PromptTokens,
+						OutputTokens:               resp.Usage.OutputTokens,
+						CachedTokens:               resp.Usage.CachedTokens,
+						EstCostUSD:                 resp.Usage.EstCostUSD,
+						SpendAlreadyCommitted:      resp.Usage.SpendCommitted,
+						VerifyStatus:               provenance.VerifyNotRun,
+						SourceLicense:              cart.Manifest.Provenance.SourceLicense,
+						Trainable:                  false,
+						LatencyMS:                  resp.LatencyMS,
+						PromptText:                 req.Prompt,
+						FailureExcerpt:             trimRouterExcerpt(err.Error(), 500),
+						CreatedAt:                  r.nowFunc().UTC(),
 					})
 					if recErr != nil && resp.Usage.EstCostUSD > 0 {
 						return AttemptSummary{}, errors.Join(
@@ -1567,6 +1613,11 @@ func (r *Router) executeAttempt(
 			}
 			outText = resp.Text
 			resolvedModel = resp.Model
+			respRequestedModel = firstNonEmpty(resp.RequestedModel, model)
+			respServedVersion = firstNonEmpty(resp.ServedModelVersion, resp.Model)
+			respOriginClass = resp.OriginClass
+			respPrivacyTier = resp.BillingPrivacyTier
+			respORTrainingVerified = resp.OpenRouterTrainingVerified
 			usage = resp.Usage
 			latencyMS = resp.LatencyMS
 			agentTurns = 1
@@ -1607,31 +1658,36 @@ func (r *Router) executeAttempt(
 	}
 
 	execRec, err := r.st.RecordExecution(ctx, store.ExecutionRecord{
-		ParentExecutionID:      parentExecID,
-		ProprietaryLineage:     req.ForceProprietaryTaint,
-		ProjectName:            r.projectName,
-		TaskTier:               tier,
-		CapabilityTag:          cart.CapabilityTag(),
-		ProviderID:             prov.ID,
-		ModelName:              resolvedModel,
-		RecipeIDs:              hintIDs,
-		PromptTokens:           usage.PromptTokens,
-		OutputTokens:           usage.OutputTokens,
-		CachedTokens:           usage.CachedTokens,
-		CalibratedPromptBytes:  calibratedPromptBytes,
-		CalibratedPromptTokens: calibratedPromptTokens,
-		EstCostUSD:             usage.EstCostUSD,
-		SpendAlreadyCommitted:  usage.SpendCommitted,
-		VerifyStatus:           verRes.Status,
-		SourceLicense:          effSourceLic,
-		Trainable:              cart.Manifest.Provenance.Trainable && !cart.IsCommercial() && !req.ForceCommercialTaint && hostShellRuns == 0,
-		CommercialCartridgeRef: commRef,
-		CommercialBundleSerial: commSerial,
-		LatencyMS:              latencyMS,
-		PromptText:             req.Prompt,
-		OutputText:             outText,
-		FailureExcerpt:         verRes.FailureExcerpt,
-		CreatedAt:              r.nowFunc().UTC(),
+		ParentExecutionID:          parentExecID,
+		ProprietaryLineage:         req.ForceProprietaryTaint,
+		ProjectName:                r.projectName,
+		TaskTier:                   tier,
+		CapabilityTag:              cart.CapabilityTag(),
+		ProviderID:                 prov.ID,
+		ModelName:                  resolvedModel,
+		RequestedModel:             firstNonEmpty(respRequestedModel, model),
+		ServedModelVersion:         firstNonEmpty(respServedVersion, resolvedModel),
+		OriginClass:                respOriginClass,
+		BillingPrivacyTier:         respPrivacyTier,
+		OpenRouterTrainingVerified: respORTrainingVerified,
+		RecipeIDs:                  hintIDs,
+		PromptTokens:               usage.PromptTokens,
+		OutputTokens:               usage.OutputTokens,
+		CachedTokens:               usage.CachedTokens,
+		CalibratedPromptBytes:      calibratedPromptBytes,
+		CalibratedPromptTokens:     calibratedPromptTokens,
+		EstCostUSD:                 usage.EstCostUSD,
+		SpendAlreadyCommitted:      usage.SpendCommitted,
+		VerifyStatus:               verRes.Status,
+		SourceLicense:              effSourceLic,
+		Trainable:                  cart.Manifest.Provenance.Trainable && !cart.IsCommercial() && !req.ForceCommercialTaint && hostShellRuns == 0,
+		CommercialCartridgeRef:     commRef,
+		CommercialBundleSerial:     commSerial,
+		LatencyMS:                  latencyMS,
+		PromptText:                 req.Prompt,
+		OutputText:                 outText,
+		FailureExcerpt:             verRes.FailureExcerpt,
+		CreatedAt:                  r.nowFunc().UTC(),
 	})
 	if err != nil {
 		return AttemptSummary{}, fmt.Errorf("record execution telemetry: %w", err)
@@ -1915,6 +1971,30 @@ func shouldSkipShadowStagePath(relSlash string) bool {
 	return false
 }
 
+// delegateInSecretFilteredStage clones workDir into an ephemeral secret-filtered
+// staging directory (omitting `.env`, `kubeconfig`, `*.key`, `*.pem`, `.aws/credentials`,
+// etc.) before invoking consumer `agy -p`, then flushes only contained regular
+// edits back to workDir via O_NOFOLLOW writes.
+func delegateInSecretFilteredStage(
+	ctx context.Context,
+	del providers.TaskDelegator,
+	brief providers.TaskBrief,
+) (providers.DelegationResult, []string, error) {
+	tempOverlay := agent.NewShadowOverlay()
+	res, modified, err := delegateInShadowSandbox(ctx, del, brief, tempOverlay)
+	if err != nil {
+		return res, nil, err
+	}
+	if tempOverlay.HasChanges() {
+		applied, aErr := tempOverlay.ApplyToWorkDir(brief.WorkDir)
+		if aErr != nil {
+			return res, applied, fmt.Errorf("apply secret-filtered agy workspace edits: %w", aErr)
+		}
+		return res, applied, nil
+	}
+	return res, modified, nil
+}
+
 // delegateInShadowSandbox clones workDir into an ephemeral temporary staging
 // directory, invokes a black-box TaskDelegator (e.g. dogfooding subscription CLI)
 // inside the staging clone, and imports any created or modified files back into
@@ -2088,12 +2168,20 @@ func (r *Router) CaptureVerifiedRecipe(
 		OriginProvider:         execRec.ProviderID,
 		OriginModel:            execRec.ModelName,
 		OriginExecutionID:      execRec.ID,
+		OriginClass:            execRec.OriginClass,
+		BillingPrivacyTier:     execRec.BillingPrivacyTier,
+		RequestedModel:         execRec.RequestedModel,
+		ServedModelVersion:     execRec.ServedModelVersion,
+		LicenseRef:             execRec.LicenseRef,
 		TOSClass:               execRec.TOSClass,
 		ProprietaryLineage:     execRec.ProprietaryLineage,
+		JudgeTainted:           execRec.JudgeTainted,
 		VerifyStatus:           execRec.VerifyStatus,
 		VerifiedPass:           execRec.VerifiedPass,
 		SourceLicense:          execRec.SourceLicense,
 		Trainable:              execRec.Trainable,
+		TrainingEligible:       execRec.TrainingEligible,
+		TrainingJudgeEligible:  execRec.TrainingJudgeEligible,
 		CommercialCartridgeRef: execRec.CommercialCartridgeRef,
 		CommercialBundleSerial: execRec.CommercialBundleSerial,
 		Status:                 store.RecipeStatusActive,

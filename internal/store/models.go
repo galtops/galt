@@ -58,37 +58,46 @@ const (
 
 // Recipe represents a reusable solution pattern in the local hybrid cache.
 type Recipe struct {
-	RowIDSeq               int64
-	ID                     string
-	SigHash                string
-	Title                  string
-	Intent                 string
-	CapabilityTag          string
-	LangStack              string
-	SolutionPattern        string
-	OriginProvider         string
-	OriginModel            string
-	OriginExecutionID      string // Optional execution ID whose lineage taints this recipe if proprietary
-	TOSClass               provenance.TOSClass
-	ProprietaryLineage     bool
-	VerifyStatus           provenance.VerifyStatus
-	VerifiedPass           bool
-	SourceLicense          string
-	Trainable              bool
-	CommercialCartridgeRef string // Optional GaltOps-Commercial Cartridge `name@version` provenance audit stamp
-	CommercialBundleSerial string // Optional `.cartridge.enc` `bundle_serial` audit stamp
-	InMemoryOnly           bool   // True for decrypted in-RAM `.cartridge.enc` seed hits (never persisted or linked in execution_recipes)
-	Version                int
-	SupersededBy           string
-	Status                 RecipeStatus
-	UseCount               int
-	PassCount              int
-	FailCount              int
-	FlaggedFailBaseline    int
-	AvgAdaptTokens         float64
-	LastVerifiedAt         *time.Time
-	CreatedAt              time.Time
-	UpdatedAt              time.Time
+	RowIDSeq                   int64
+	ID                         string
+	SigHash                    string
+	Title                      string
+	Intent                     string
+	CapabilityTag              string
+	LangStack                  string
+	SolutionPattern            string
+	OriginProvider             string
+	OriginModel                string
+	RequestedModel             string
+	ServedModelVersion         string
+	OriginExecutionID          string // Optional execution ID whose lineage/judge status propagates to this recipe
+	OriginClass                provenance.OriginClass
+	BillingPrivacyTier         provenance.BillingPrivacyTier
+	OpenRouterTrainingVerified bool
+	TOSClass                   provenance.TOSClass
+	ProprietaryLineage         bool
+	JudgeTainted               bool
+	VerifyStatus               provenance.VerifyStatus
+	VerifiedPass               bool
+	SourceLicense              string
+	LicenseRef                 string
+	Trainable                  bool
+	TrainingEligible           bool
+	TrainingJudgeEligible      bool
+	CommercialCartridgeRef     string // Optional GaltOps-Commercial Cartridge `name@version` provenance audit stamp
+	CommercialBundleSerial     string // Optional `.cartridge.enc` `bundle_serial` audit stamp
+	InMemoryOnly               bool   // True for decrypted in-RAM `.cartridge.enc` seed hits (never persisted or linked in execution_recipes)
+	Version                    int
+	SupersededBy               string
+	Status                     RecipeStatus
+	UseCount                   int
+	PassCount                  int
+	FailCount                  int
+	FlaggedFailBaseline        int
+	AvgAdaptTokens             float64
+	LastVerifiedAt             *time.Time
+	CreatedAt                  time.Time
+	UpdatedAt                  time.Time
 }
 
 // SearchQuery specifies parameters for hybrid FTS5 + sqlite-vec RRF retrieval.
@@ -111,35 +120,44 @@ type ScoredRecipe struct {
 
 // ExecutionRecord captures telemetry and provenance for one routed task run.
 type ExecutionRecord struct {
-	ID                     string
-	ParentExecutionID      string
-	ProjectName            string
-	TaskTier               string
-	CapabilityTag          string
-	ProviderID             string
-	ModelName              string
-	RecipeID               string   // Primary recipe hint (first element of RecipeIDs if empty)
-	RecipeIDs              []string // All recipe hints injected into this turn/delegation
-	PromptTokens           int
-	OutputTokens           int
-	CachedTokens           int
-	CalibratedPromptBytes  int // Optional single-turn full-wire UTF-8 byte count paired with CalibratedPromptTokens for EWMA calibration
-	CalibratedPromptTokens int // Optional single-turn non-multimodal prompt token count paired with CalibratedPromptBytes
-	EstCostUSD             float64
-	SpendAlreadyCommitted  bool // True when MeteredOpenAIClient already reserved & reconciled EstCostUSD atomically in providers.spent_month_usd
-	TOSClass               provenance.TOSClass
-	ProprietaryLineage     bool
-	VerifyStatus           provenance.VerifyStatus
-	VerifiedPass           bool
-	SourceLicense          string
-	Trainable              bool
-	CommercialCartridgeRef string // Optional GaltOps-Commercial Cartridge `name@version` provenance audit stamp
-	CommercialBundleSerial string // Optional `.cartridge.enc` `bundle_serial` audit stamp
-	LatencyMS              int64
-	PromptText             string
-	OutputText             string
-	FailureExcerpt         string
-	CreatedAt              time.Time
+	ID                         string
+	ParentExecutionID          string
+	ProjectName                string
+	TaskTier                   string
+	CapabilityTag              string
+	ProviderID                 string
+	ModelName                  string
+	RequestedModel             string
+	ServedModelVersion         string
+	OriginClass                provenance.OriginClass
+	BillingPrivacyTier         provenance.BillingPrivacyTier
+	OpenRouterTrainingVerified bool
+	RecipeID                   string   // Primary recipe hint (first element of RecipeIDs if empty)
+	RecipeIDs                  []string // All recipe hints injected into this turn/delegation
+	PromptTokens               int
+	OutputTokens               int
+	CachedTokens               int
+	CalibratedPromptBytes      int // Optional single-turn full-wire UTF-8 byte count paired with CalibratedPromptTokens for EWMA calibration
+	CalibratedPromptTokens     int // Optional single-turn non-multimodal prompt token count paired with CalibratedPromptBytes
+	EstCostUSD                 float64
+	SpendAlreadyCommitted      bool // True when MeteredOpenAIClient already reserved & reconciled EstCostUSD atomically in providers.spent_month_usd
+	TOSClass                   provenance.TOSClass
+	ProprietaryLineage         bool
+	JudgeTainted               bool
+	VerifyStatus               provenance.VerifyStatus
+	VerifiedPass               bool
+	SourceLicense              string
+	LicenseRef                 string
+	Trainable                  bool
+	TrainingEligible           bool
+	TrainingJudgeEligible      bool
+	CommercialCartridgeRef     string // Optional GaltOps-Commercial Cartridge `name@version` provenance audit stamp
+	CommercialBundleSerial     string // Optional `.cartridge.enc` `bundle_serial` audit stamp
+	LatencyMS                  int64
+	PromptText                 string
+	OutputText                 string
+	FailureExcerpt             string
+	CreatedAt                  time.Time
 }
 
 // ReviewStatus tracks items enqueued for Phase 3 Idle-Time Critic inspection.

@@ -34,6 +34,7 @@ type CursorCloudAgentsConfig struct {
 	ID                 string
 	BYOK               bool
 	TOSClass           provenance.TOSClass
+	RequireZDR         bool
 	Enabled            bool
 	BaseURL            string
 	APIKey             string
@@ -169,6 +170,9 @@ type cursorConversationResp struct {
 func (c *CursorCloudAgentsClient) DelegateTask(ctx context.Context, brief TaskBrief) (DelegationResult, error) {
 	if strings.TrimSpace(brief.TaskPrompt) == "" {
 		return DelegationResult{}, fmt.Errorf("cursor_cloud_agents (%s): task prompt is required", c.cfg.ID)
+	}
+	if c.cfg.RequireZDR {
+		return DelegationResult{}, fmt.Errorf("cursor_cloud_agents (%s): %w (remote repository VMs and /v0/agents/{id}/conversation are stateful)", c.cfg.ID, ErrZDRRequiredUnsupported)
 	}
 
 	renderedPrompt := RenderTaskBrief(brief)
@@ -361,10 +365,13 @@ func (c *CursorCloudAgentsClient) DelegateTask(ctx context.Context, brief TaskBr
 		resolvedModel = c.cfg.DefaultModel
 	}
 	res := DelegationResult{
-		Text:      finalText,
-		Model:     resolvedModel,
-		ExitCode:  0,
-		LatencyMS: latencyMS,
+		Text:               finalText,
+		Model:              resolvedModel,
+		DownstreamModel:    resolvedModel,
+		OriginClass:        provenance.OriginPaidAPIFirstParty,
+		BillingPrivacyTier: provenance.PrivacyStatefulNonZDR,
+		ExitCode:           0,
+		LatencyMS:          latencyMS,
 		Usage: TokenUsage{
 			PromptTokens:    inToks,
 			OutputTokens:    outToks,

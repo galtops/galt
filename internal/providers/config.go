@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -37,39 +38,43 @@ type DefaultsConfig struct {
 
 // ProviderSpec configures one local, subscription_cli, or metered_api backend.
 type ProviderSpec struct {
-	ID                     string                  `yaml:"id"`
-	Kind                   provenance.ProviderKind `yaml:"kind"`
-	TOSClass               provenance.TOSClass     `yaml:"tos_class"`
-	Enabled                bool                    `yaml:"enabled"`
-	BYOK                   bool                    `yaml:"byok,omitempty"`
-	Backend                string                  `yaml:"backend,omitempty"`
-	Capabilities           *ProviderCapabilities   `yaml:"capabilities,omitempty"`
-	APIFormat              string                  `yaml:"api_format,omitempty"`
-	Role                   string                  `yaml:"role,omitempty"`
-	BaseURL                string                  `yaml:"base_url,omitempty"`
-	CACertFile             string                  `yaml:"ca_cert_file,omitempty"`
-	APIKeyEnv              string                  `yaml:"api_key_env,omitempty"`
-	ImagesAPIKeyEnv        string                  `yaml:"images_api_key_env,omitempty"`
-	DefaultModel           string                  `yaml:"default_model,omitempty"`
-	Repository             string                  `yaml:"repository,omitempty"`
-	RepositoryRef          string                  `yaml:"repository_ref,omitempty"`
-	DualGPUModels          []string                `yaml:"dual_gpu_models,omitempty"`
-	EmbedModel             string                  `yaml:"embed_model,omitempty"`
-	ContextWindow          int                     `yaml:"context_window,omitempty"`
-	CompactionBudgetTokens int                     `yaml:"compaction_budget_tokens,omitempty"`
-	ModelContextWindows    map[string]int          `yaml:"model_context_windows,omitempty"`
-	ExpiresAt              string                  `yaml:"expires_at,omitempty"`
-	MonthlyCapUSD          float64                 `yaml:"monthly_cap_usd,omitempty"`
-	InputCostPer1MUSD      float64                 `yaml:"input_cost_per_1m_usd,omitempty"`
-	OutputCostPer1MUSD     float64                 `yaml:"output_cost_per_1m_usd,omitempty"`
-	ColdStartToks          int                     `yaml:"cold_start_toks,omitempty"`
-	Command                []string                `yaml:"command,omitempty"`
-	StdinPrompt            bool                    `yaml:"stdin_prompt,omitempty"`
-	OutputFormat           string                  `yaml:"output_format,omitempty"`
-	TimeoutSeconds         int                     `yaml:"timeout_seconds,omitempty"`
-	RawPrefixHeader        string                  `yaml:"raw_prefix_header,omitempty"`
-	AutoLeaseHeader        string                  `yaml:"auto_lease_header,omitempty"`
-	Headers                map[string]string       `yaml:"headers,omitempty"`
+	ID                     string                   `yaml:"id"`
+	Kind                   provenance.ProviderKind  `yaml:"kind"`
+	TOSClass               provenance.TOSClass      `yaml:"tos_class"`
+	Enabled                bool                     `yaml:"enabled"`
+	BYOK                   bool                     `yaml:"byok,omitempty"`
+	BillingTier            string                   `yaml:"billing_tier,omitempty"`             // local | paid_verified | unpaid_consumer
+	PrivacyTier            string                   `yaml:"privacy_tier,omitempty"`             // local | paid_zdr | paid_standard | stateful_non_zdr | unpaid_consumer
+	OpenRouterTrainingLane bool                     `yaml:"openrouter_training_lane,omitempty"` // Explicit opt-in OpenRouter open-weight distillation lane
+	OpenRouterPrefs        *OpenRouterProviderPrefs `yaml:"openrouter_prefs,omitempty"`
+	Backend                string                   `yaml:"backend,omitempty"`
+	Capabilities           *ProviderCapabilities    `yaml:"capabilities,omitempty"`
+	APIFormat              string                   `yaml:"api_format,omitempty"`
+	Role                   string                   `yaml:"role,omitempty"`
+	BaseURL                string                   `yaml:"base_url,omitempty"`
+	CACertFile             string                   `yaml:"ca_cert_file,omitempty"`
+	APIKeyEnv              string                   `yaml:"api_key_env,omitempty"`
+	ImagesAPIKeyEnv        string                   `yaml:"images_api_key_env,omitempty"`
+	DefaultModel           string                   `yaml:"default_model,omitempty"`
+	Repository             string                   `yaml:"repository,omitempty"`
+	RepositoryRef          string                   `yaml:"repository_ref,omitempty"`
+	DualGPUModels          []string                 `yaml:"dual_gpu_models,omitempty"`
+	EmbedModel             string                   `yaml:"embed_model,omitempty"`
+	ContextWindow          int                      `yaml:"context_window,omitempty"`
+	CompactionBudgetTokens int                      `yaml:"compaction_budget_tokens,omitempty"`
+	ModelContextWindows    map[string]int           `yaml:"model_context_windows,omitempty"`
+	ExpiresAt              string                   `yaml:"expires_at,omitempty"`
+	MonthlyCapUSD          float64                  `yaml:"monthly_cap_usd,omitempty"`
+	InputCostPer1MUSD      float64                  `yaml:"input_cost_per_1m_usd,omitempty"`
+	OutputCostPer1MUSD     float64                  `yaml:"output_cost_per_1m_usd,omitempty"`
+	ColdStartToks          int                      `yaml:"cold_start_toks,omitempty"`
+	Command                []string                 `yaml:"command,omitempty"`
+	StdinPrompt            bool                     `yaml:"stdin_prompt,omitempty"`
+	OutputFormat           string                   `yaml:"output_format,omitempty"`
+	TimeoutSeconds         int                      `yaml:"timeout_seconds,omitempty"`
+	RawPrefixHeader        string                   `yaml:"raw_prefix_header,omitempty"`
+	AutoLeaseHeader        string                   `yaml:"auto_lease_header,omitempty"`
+	Headers                map[string]string        `yaml:"headers,omitempty"`
 }
 
 // LoadConfigFile reads and strictly validates a providers.yaml file.
@@ -141,10 +146,44 @@ func (c *FileConfig) Validate() error {
 				return fmt.Errorf("providers config: provider %q has unsupported backend %q (expected ollama, vllm, llama_cpp, sglang, lmstudio, localai, litellm, galtforge, insightforge, or openai_compat)", id, p.Backend)
 			}
 		}
-		// Clean-room structural rule: CLI delegate and metered_api backends wrap
-		// external commercial services and may never declare open_permissive or user_local.
-		if (provenance.IsCLIDelegateKind(p.Kind) || p.Kind == provenance.KindMeteredAPI) && p.TOSClass != provenance.TOSProprietary {
+		// Clean-room structural rule: CLI delegates and standard metered_api backends
+		// wrap external commercial services and must declare tos_class=proprietary.
+		// The sole exception is an explicit OpenRouter open-weight training lane
+		// (`openrouter_training_lane: true`), which must satisfy all 4 OpenRouter
+		// distillation/ZDR flags and remains fail-closed behind ALLOW_OPENROUTER_TRAINING.
+		if provenance.IsCLIDelegateKind(p.Kind) && p.TOSClass != provenance.TOSProprietary {
 			return fmt.Errorf("providers config: %s provider %q must declare tos_class=proprietary", p.Kind, id)
+		}
+		if p.Kind == provenance.KindMeteredAPI {
+			if p.OpenRouterTrainingLane {
+				if p.EffectiveAPIFormat() != APIFormatOpenAICompat {
+					return fmt.Errorf("providers config: openrouter_training_lane provider %q requires api_format=%q", id, APIFormatOpenAICompat)
+				}
+				if err := ValidateOpenRouterStructurePrefs(p.OpenRouterPrefs, true); err != nil {
+					return fmt.Errorf("providers config: provider %q: %w", id, err)
+				}
+			} else if p.TOSClass != provenance.TOSProprietary {
+				return fmt.Errorf("providers config: %s provider %q must declare tos_class=proprietary", p.Kind, id)
+			}
+		} else if p.OpenRouterTrainingLane {
+			return fmt.Errorf("providers config: openrouter_training_lane is only valid on kind=metered_api (provider %q has kind=%s)", id, p.Kind)
+		}
+		if p.OpenRouterPrefs != nil && !p.OpenRouterTrainingLane {
+			if err := ValidateOpenRouterStructurePrefs(p.OpenRouterPrefs, false); err != nil {
+				return fmt.Errorf("providers config: provider %q: %w", id, err)
+			}
+		}
+		if bt := strings.ToLower(strings.TrimSpace(p.BillingTier)); bt != "" {
+			switch bt {
+			case "local", "paid_verified", "unpaid_consumer":
+			default:
+				return fmt.Errorf("providers config: provider %q has unsupported billing_tier %q (expected local, paid_verified, or unpaid_consumer)", id, p.BillingTier)
+			}
+		}
+		if pt := strings.ToLower(strings.TrimSpace(p.PrivacyTier)); pt != "" {
+			if !provenance.BillingPrivacyTier(pt).Valid() || pt == string(provenance.PrivacyUnknown) {
+				return fmt.Errorf("providers config: provider %q has unsupported privacy_tier %q (expected local, paid_zdr, paid_standard, stateful_non_zdr, or unpaid_consumer)", id, p.PrivacyTier)
+			}
 		}
 		if p.MonthlyCapUSD < 0 || p.InputCostPer1MUSD < 0 || p.OutputCostPer1MUSD < 0 || p.ColdStartToks < 0 || p.TimeoutSeconds < 0 || p.ContextWindow < 0 || p.CompactionBudgetTokens < 0 {
 			return fmt.Errorf("providers config: provider %q has negative cap, context_window, compaction_budget_tokens, cold_start_toks, or timeout", id)
@@ -220,6 +259,132 @@ func (c *FileConfig) Validate() error {
 		}
 	}
 	return nil
+}
+
+// ValidateOpenRouterStructurePrefs checks static structural invariants on OpenRouter
+// `provider` preferences (pairing `order`/`only` with `allow_fallbacks: false`,
+// validating `data_collection`, and verifying all 4 flags on the training lane).
+func ValidateOpenRouterStructurePrefs(prefs *OpenRouterProviderPrefs, trainingLane bool) error {
+	if prefs != nil {
+		if (len(prefs.Order) > 0 || len(prefs.Only) > 0) && (prefs.AllowFallbacks == nil || *prefs.AllowFallbacks) {
+			return ErrOpenRouterFallbackLockRequired
+		}
+		if dc := strings.ToLower(strings.TrimSpace(prefs.DataCollection)); dc != "" && dc != "deny" && dc != "allow" {
+			return fmt.Errorf("openrouter_prefs.data_collection %q invalid (expected \"deny\" or \"allow\")", prefs.DataCollection)
+		}
+	}
+	if trainingLane {
+		if prefs == nil ||
+			prefs.EnforceDistillableText == nil || !*prefs.EnforceDistillableText ||
+			!strings.EqualFold(strings.TrimSpace(prefs.DataCollection), "deny") ||
+			prefs.ZDR == nil || !*prefs.ZDR ||
+			prefs.AllowFallbacks == nil || *prefs.AllowFallbacks {
+			return ErrOpenRouterTrainingFlagsInvalid
+		}
+	}
+	return nil
+}
+
+// ValidateOpenRouterRuntimeCall enforces the runtime kill switch, all 4 OpenRouter
+// training flags, `order`/`only` fallback lock, and exact-pinned license allowlist.
+func ValidateOpenRouterRuntimeCall(prefs *OpenRouterProviderPrefs, trainingLane bool, model string, pol provenance.Policy) error {
+	if err := ValidateOpenRouterStructurePrefs(prefs, trainingLane); err != nil {
+		return err
+	}
+	if !trainingLane {
+		return nil
+	}
+	if !pol.AllowOpenRouterTrainingEnabled() {
+		return ErrOpenRouterTrainingDisabled
+	}
+	if isOpenRouterFreeModel(model) {
+		return fmt.Errorf("%w: %q is an unpaid/free endpoint", ErrOpenRouterModelNotLicenseCleared, model)
+	}
+	if _, _, ok := provenance.ClassifyPinnedOpenRouterTrainingModel(model, pol); !ok {
+		return fmt.Errorf("%w: %q", ErrOpenRouterModelNotLicenseCleared, model)
+	}
+	return nil
+}
+
+// IsAgyCLI reports whether p invokes Google's Antigravity (`agy`) CLI subagent.
+func (p ProviderSpec) IsAgyCLI() bool {
+	if !provenance.IsCLIDelegateKind(p.Kind) {
+		return false
+	}
+	if len(p.Command) > 0 {
+		bin := strings.ToLower(strings.TrimSuffix(filepath.Base(strings.TrimSpace(p.Command[0])), ".exe"))
+		if bin == "agy" {
+			return true
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(p.OutputFormat), "agy_json") ||
+		strings.Contains(strings.ToLower(strings.TrimSpace(p.ID)), "agy")
+}
+
+// IsOpenRouterEndpoint reports whether p routes through OpenRouter.
+func (p ProviderSpec) IsOpenRouterEndpoint() bool {
+	if p.Kind != provenance.KindMeteredAPI {
+		return false
+	}
+	lowURL := strings.ToLower(strings.TrimSpace(p.BaseURL))
+	lowID := strings.ToLower(strings.TrimSpace(p.ID))
+	return p.OpenRouterTrainingLane ||
+		p.OpenRouterPrefs != nil ||
+		strings.Contains(lowURL, "openrouter.ai") ||
+		lowID == "openrouter" ||
+		strings.HasPrefix(lowID, "openrouter_") ||
+		strings.HasPrefix(lowID, "openrouter-")
+}
+
+// EffectiveOriginClass resolves the canonical response-boundary OriginClass for p.
+func (p ProviderSpec) EffectiveOriginClass() provenance.OriginClass {
+	switch p.Kind {
+	case provenance.KindLocal:
+		return provenance.OriginLocalOllama
+	case provenance.KindSubscriptionCLI, provenance.KindUserCLIDelegate:
+		if p.IsAgyCLI() {
+			return provenance.OriginAgySubagent
+		}
+		return provenance.OriginCLISubagent
+	case provenance.KindMeteredAPI:
+		if p.IsOpenRouterEndpoint() {
+			if p.OpenRouterTrainingLane {
+				return provenance.OriginOpenRouterOpenWeight
+			}
+			return provenance.OriginOpenRouterClosed
+		}
+		return provenance.OriginPaidAPIFirstParty
+	default:
+		return provenance.OriginUnknown
+	}
+}
+
+// EffectiveBillingPrivacyTier resolves the data-retention and billing tier for (p, model).
+func (p ProviderSpec) EffectiveBillingPrivacyTier(model string) provenance.BillingPrivacyTier {
+	if strings.EqualFold(strings.TrimSpace(p.BillingTier), "unpaid_consumer") || isOpenRouterFreeModel(model) {
+		return provenance.PrivacyUnpaidConsumer
+	}
+	if p.EffectiveAPIFormat() == APIFormatCursorCloudAgents {
+		return provenance.PrivacyStatefulNonZDR
+	}
+	if pt := provenance.BillingPrivacyTier(strings.ToLower(strings.TrimSpace(p.PrivacyTier))); pt.Valid() && pt != provenance.PrivacyUnknown {
+		return pt
+	}
+	switch p.Kind {
+	case provenance.KindLocal:
+		return provenance.PrivacyLocal
+	case provenance.KindSubscriptionCLI, provenance.KindUserCLIDelegate:
+		return provenance.PrivacyUnpaidConsumer
+	case provenance.KindMeteredAPI:
+		if p.OpenRouterTrainingLane ||
+			(p.OpenRouterPrefs != nil && p.OpenRouterPrefs.ZDR != nil && *p.OpenRouterPrefs.ZDR &&
+				strings.EqualFold(strings.TrimSpace(p.OpenRouterPrefs.DataCollection), "deny")) {
+			return provenance.PrivacyPaidZDR
+		}
+		return provenance.PrivacyPaidStandard
+	default:
+		return provenance.PrivacyUnknown
+	}
 }
 
 // EffectiveAPIFormat returns the normalized wire protocol format for p.

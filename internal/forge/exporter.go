@@ -529,16 +529,23 @@ func exportDPORecords(
 // taint invariants directly against SQLite.
 func verifyCleanRoomExecution(ctx context.Context, st *store.SQLite, ex store.ExecutionRecord) error {
 	if ex.ProprietaryLineage ||
+		ex.JudgeTainted ||
 		ex.TOSClass == provenance.TOSProprietary ||
+		ex.OriginClass == "" ||
+		ex.OriginClass.IsUnconditionallyNonTrainable() ||
+		!ex.BillingPrivacyTier.PermitsTrainingEligibility() ||
 		strings.TrimSpace(ex.CommercialCartridgeRef) != "" ||
 		strings.TrimSpace(ex.SourceLicense) == provenance.LicenseGaltOpsCommercial ||
 		!ex.VerifiedPass ||
 		ex.VerifyStatus != provenance.VerifyPassed ||
 		!ex.Trainable ||
+		!ex.TrainingEligible ||
 		!provenance.IsTrainableLicense(ex.TOSClass, ex.SourceLicense) {
 		return fmt.Errorf(
-			"%w: execution %q failed clean-room invariants (tos=%q lineage=%v verified_pass=%v status=%q trainable=%v license=%q)",
-			ErrCleanRoomViolation, ex.ID, ex.TOSClass, ex.ProprietaryLineage, ex.VerifiedPass, ex.VerifyStatus, ex.Trainable, ex.SourceLicense,
+			"%w: execution %q failed clean-room invariants (origin=%q privacy=%q tos=%q lineage=%v judge_tainted=%v verified_pass=%v status=%q trainable=%v training_eligible=%v license=%q)",
+			ErrCleanRoomViolation, ex.ID, ex.OriginClass, ex.BillingPrivacyTier, ex.TOSClass,
+			ex.ProprietaryLineage, ex.JudgeTainted, ex.VerifiedPass, ex.VerifyStatus,
+			ex.Trainable, ex.TrainingEligible, ex.SourceLicense,
 		)
 	}
 
@@ -576,22 +583,30 @@ func verifyCleanRoomExecution(ctx context.Context, st *store.SQLite, ex store.Ex
 		return err
 	}
 
+	orVerified := ex.OriginClass == provenance.OriginOpenRouterOpenWeight && ex.TrainingEligible
 	dec, err := provenance.Evaluate(provenance.Input{
-		ProviderTOS:        ex.TOSClass,
-		ModelName:          ex.ModelName,
-		DeclaredLicense:    ex.SourceLicense,
-		VerifyStatus:       ex.VerifyStatus,
-		RequestedTrainable: ex.Trainable,
-		ProprietaryTainted: ex.ProprietaryLineage,
-		LicensePolicy:      st.LicensePolicy(),
+		ProviderTOS:                ex.TOSClass,
+		OriginClass:                ex.OriginClass,
+		BillingPrivacyTier:         ex.BillingPrivacyTier,
+		ModelName:                  ex.ModelName,
+		ServedModelVersion:         ex.ServedModelVersion,
+		DeclaredLicense:            ex.SourceLicense,
+		LicenseRef:                 ex.LicenseRef,
+		VerifyStatus:               ex.VerifyStatus,
+		RequestedTrainable:         ex.Trainable && ex.TrainingEligible,
+		ProprietaryTainted:         ex.ProprietaryLineage,
+		JudgeTainted:               ex.JudgeTainted,
+		OpenRouterTrainingVerified: orVerified,
+		IsSeedOrStatic:             ex.OriginClass == provenance.OriginUserAuthored || ex.OriginClass == provenance.OriginCartridgeSeed,
+		LicensePolicy:              st.LicensePolicy(),
 	})
 	if err != nil {
 		return fmt.Errorf("%w: evaluate execution %q provenance: %v", ErrCleanRoomViolation, ex.ID, err)
 	}
-	if dec.ProprietaryLineage || !dec.VerifiedPass || !dec.Trainable || !provenance.IsTrainableLicense(dec.TOSClass, dec.SourceLicense) {
+	if dec.ProprietaryLineage || dec.JudgeTainted || !dec.VerifiedPass || !dec.Trainable || !dec.TrainingEligible || !provenance.IsTrainableLicense(dec.TOSClass, dec.SourceLicense) {
 		return fmt.Errorf(
-			"%w: execution %q rejected by provenance.Evaluate (model=%q resolved_license=%q trainable=%v)",
-			ErrCleanRoomViolation, ex.ID, ex.ModelName, dec.SourceLicense, dec.Trainable,
+			"%w: execution %q rejected by provenance.Evaluate (model=%q origin=%q resolved_license=%q trainable=%v training_eligible=%v)",
+			ErrCleanRoomViolation, ex.ID, ex.ModelName, dec.OriginClass, dec.SourceLicense, dec.Trainable, dec.TrainingEligible,
 		)
 	}
 	return nil
@@ -601,36 +616,52 @@ func verifyCleanRoomExecution(ctx context.Context, st *store.SQLite, ex store.Ex
 func verifyCleanRoomRecipe(rec store.Recipe, licPol provenance.Policy) error {
 	if rec.Status != store.RecipeStatusActive ||
 		rec.ProprietaryLineage ||
+		rec.JudgeTainted ||
 		rec.TOSClass == provenance.TOSProprietary ||
+		rec.OriginClass == "" ||
+		rec.OriginClass.IsUnconditionallyNonTrainable() ||
+		!rec.BillingPrivacyTier.PermitsTrainingEligibility() ||
 		strings.TrimSpace(rec.CommercialCartridgeRef) != "" ||
 		strings.TrimSpace(rec.SourceLicense) == provenance.LicenseGaltOpsCommercial ||
 		!rec.VerifiedPass ||
 		rec.VerifyStatus != provenance.VerifyPassed ||
 		!rec.Trainable ||
+		!rec.TrainingEligible ||
 		!provenance.IsTrainableLicense(rec.TOSClass, rec.SourceLicense) {
 		return fmt.Errorf(
-			"%w: recipe %q failed clean-room invariants (status=%q tos=%q lineage=%v verified_pass=%v trainable=%v license=%q)",
-			ErrCleanRoomViolation, rec.ID, rec.Status, rec.TOSClass, rec.ProprietaryLineage, rec.VerifiedPass, rec.Trainable, rec.SourceLicense,
+			"%w: recipe %q failed clean-room invariants (status=%q origin=%q privacy=%q tos=%q lineage=%v judge_tainted=%v verified_pass=%v trainable=%v training_eligible=%v license=%q)",
+			ErrCleanRoomViolation, rec.ID, rec.Status, rec.OriginClass, rec.BillingPrivacyTier, rec.TOSClass,
+			rec.ProprietaryLineage, rec.JudgeTainted, rec.VerifiedPass, rec.Trainable, rec.TrainingEligible, rec.SourceLicense,
 		)
 	}
 
+	isSeed := rec.OriginProvider == provenance.SystemProviderSeed ||
+		rec.OriginClass == provenance.OriginCartridgeSeed ||
+		rec.OriginClass == provenance.OriginUserAuthored
+	orVerified := rec.OriginClass == provenance.OriginOpenRouterOpenWeight && rec.TrainingEligible
 	dec, err := provenance.Evaluate(provenance.Input{
-		ProviderTOS:        rec.TOSClass,
-		ModelName:          rec.OriginModel,
-		DeclaredLicense:    rec.SourceLicense,
-		VerifyStatus:       rec.VerifyStatus,
-		RequestedTrainable: rec.Trainable,
-		ProprietaryTainted: rec.ProprietaryLineage,
-		IsSeedOrStatic:     rec.OriginProvider == provenance.SystemProviderSeed,
-		LicensePolicy:      licPol,
+		ProviderTOS:                rec.TOSClass,
+		OriginClass:                rec.OriginClass,
+		BillingPrivacyTier:         rec.BillingPrivacyTier,
+		ModelName:                  rec.OriginModel,
+		ServedModelVersion:         rec.ServedModelVersion,
+		DeclaredLicense:            rec.SourceLicense,
+		LicenseRef:                 rec.LicenseRef,
+		VerifyStatus:               rec.VerifyStatus,
+		RequestedTrainable:         rec.Trainable && rec.TrainingEligible,
+		ProprietaryTainted:         rec.ProprietaryLineage,
+		JudgeTainted:               rec.JudgeTainted,
+		OpenRouterTrainingVerified: orVerified,
+		IsSeedOrStatic:             isSeed,
+		LicensePolicy:              licPol,
 	})
 	if err != nil {
 		return fmt.Errorf("%w: evaluate recipe %q provenance: %v", ErrCleanRoomViolation, rec.ID, err)
 	}
-	if dec.ProprietaryLineage || !dec.VerifiedPass || !dec.Trainable || !provenance.IsTrainableLicense(dec.TOSClass, dec.SourceLicense) {
+	if dec.ProprietaryLineage || dec.JudgeTainted || !dec.VerifiedPass || !dec.Trainable || !dec.TrainingEligible || !provenance.IsTrainableLicense(dec.TOSClass, dec.SourceLicense) {
 		return fmt.Errorf(
-			"%w: recipe %q rejected by provenance.Evaluate (origin_model=%q resolved_license=%q trainable=%v)",
-			ErrCleanRoomViolation, rec.ID, rec.OriginModel, dec.SourceLicense, dec.Trainable,
+			"%w: recipe %q rejected by provenance.Evaluate (origin_model=%q origin=%q resolved_license=%q trainable=%v training_eligible=%v)",
+			ErrCleanRoomViolation, rec.ID, rec.OriginModel, dec.OriginClass, dec.SourceLicense, dec.Trainable, dec.TrainingEligible,
 		)
 	}
 	return nil
@@ -656,14 +687,19 @@ func verifyCleanRoomDPOPair(ctx context.Context, st *store.SQLite, pair store.Cl
 		return fmt.Errorf("load rejected DPO execution %q: %w", pair.RejectedExecutionID, err)
 	}
 	if rejectedExec.ProprietaryLineage ||
+		rejectedExec.JudgeTainted ||
 		rejectedExec.TOSClass == provenance.TOSProprietary ||
+		rejectedExec.OriginClass == "" ||
+		rejectedExec.OriginClass.IsUnconditionallyNonTrainable() ||
+		!rejectedExec.BillingPrivacyTier.PermitsTrainingEligibility() ||
 		strings.TrimSpace(rejectedExec.CommercialCartridgeRef) != "" ||
 		strings.TrimSpace(rejectedExec.SourceLicense) == provenance.LicenseGaltOpsCommercial ||
 		!provenance.IsTrainableLicense(rejectedExec.TOSClass, rejectedExec.SourceLicense) {
 		return fmt.Errorf(
-			"%w: rejected DPO execution %q is not clean-room (tos=%q lineage=%v model=%q license=%q)",
-			ErrCleanRoomViolation, rejectedExec.ID, rejectedExec.TOSClass,
-			rejectedExec.ProprietaryLineage, rejectedExec.ModelName, rejectedExec.SourceLicense,
+			"%w: rejected DPO execution %q is not clean-room (origin=%q privacy=%q tos=%q lineage=%v judge_tainted=%v model=%q license=%q)",
+			ErrCleanRoomViolation, rejectedExec.ID, rejectedExec.OriginClass, rejectedExec.BillingPrivacyTier,
+			rejectedExec.TOSClass, rejectedExec.ProprietaryLineage, rejectedExec.JudgeTainted,
+			rejectedExec.ModelName, rejectedExec.SourceLicense,
 		)
 	}
 	if rejectedExec.TOSClass == provenance.TOSOpenPermissive {
@@ -707,10 +743,13 @@ func verifyExecutionRecipesCleanRoom(ctx context.Context, st *store.SQLite, ex s
 			}
 			return fmt.Errorf("verify linked recipe %q on execution %q: %w", rid, ex.ID, err)
 		}
-		if rec.ProprietaryLineage || rec.TOSClass == provenance.TOSProprietary {
+		if rec.ProprietaryLineage || rec.TOSClass == provenance.TOSProprietary ||
+			rec.OriginClass.IsUnconditionallyNonTrainable() ||
+			strings.TrimSpace(rec.CommercialCartridgeRef) != "" ||
+			strings.TrimSpace(rec.SourceLicense) == provenance.LicenseGaltOpsCommercial {
 			return fmt.Errorf(
-				"%w: execution %q linked to proprietary-tainted recipe %q",
-				ErrCleanRoomViolation, ex.ID, rid,
+				"%w: execution %q linked to non-clean-room recipe %q (license=%q origin=%q)",
+				ErrCleanRoomViolation, ex.ID, rid, rec.SourceLicense, rec.OriginClass,
 			)
 		}
 	}

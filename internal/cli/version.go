@@ -58,6 +58,7 @@ type VersionJSONReport struct {
 	MCPProtocolVersion            string                 `json:"mcp_protocol_version"`
 	SQLiteEngine                  SQLiteEngineInfo       `json:"sqlite_engine"`
 	StoreDBPath                   string                 `json:"store_db_path"`
+	StoreDBSource                 string                 `json:"store_db_source,omitempty"`
 	DBStatus                      string                 `json:"db_status"`
 	DBSchemaVersion               *int                   `json:"db_schema_version"`
 	BinarySchemaVersion           int                    `json:"binary_schema_version"`
@@ -152,9 +153,16 @@ func (a *App) runVersion(ctx context.Context, args []string) error {
 
 func buildVersionReport(ctx context.Context, bi brand.BuildInfo, configDirOverride string) VersionJSONReport {
 	var rawDBPath string
+	var dbSource string
 	var polCfg *policy.FileConfig
 	if cfgDir, err := resolveConfigDir(configDirOverride); err == nil && strings.TrimSpace(cfgDir) != "" {
-		rawDBPath = filepath.Join(cfgDir, brand.DefaultDBFileName)
+		if target, tErr := resolveRuntimeDBPath(cfgDir, ""); tErr == nil {
+			rawDBPath = target.Path
+			dbSource = target.Source
+		} else {
+			rawDBPath = filepath.Join(cfgDir, brand.DefaultDBFileName)
+			dbSource = "default"
+		}
 		if loadedPol, pErr := policy.LoadOrDefault(filepath.Join(cfgDir, brand.DefaultPolicyFileName)); pErr == nil {
 			polCfg = loadedPol
 		}
@@ -195,6 +203,7 @@ func buildVersionReport(ctx context.Context, bi brand.BuildInfo, configDirOverri
 			SQLiteVecVersion: store.SQLiteVecVersion,
 		},
 		StoreDBPath:         brand.RedactHomePath(rawDBPath),
+		StoreDBSource:       dbSource,
 		DBStatus:            probe.Status,
 		DBSchemaVersion:     probe.SchemaVersion,
 		BinarySchemaVersion: probe.BinarySchemaVersion,

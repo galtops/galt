@@ -42,18 +42,20 @@ var defaultProtectedInfraTargets = []string{"prod", "production"}
 
 // FileConfig models ~/.config/galt/policy.yaml.
 type FileConfig struct {
-	Version              int                   `yaml:"version"`
-	CommercialMode       bool                  `yaml:"commercial_mode,omitempty"`
-	AllowUserCLIDelegate bool                  `yaml:"allow_user_cli_delegate,omitempty"`
-	AllowedCLIDelegates  []string              `yaml:"allowed_cli_delegates,omitempty"`
-	DefaultExecutionMode string                `yaml:"default_execution_mode,omitempty"`
-	Concurrency          ConcurrencyConfig     `yaml:"concurrency,omitempty"`
-	Shell                ShellConfig           `yaml:"shell,omitempty"`
-	HumanEscalation      HumanEscalationConfig `yaml:"human_escalation,omitempty"`
-	Triggers             TriggersPolicyConfig  `yaml:"triggers,omitempty"`
-	Telemetry            TelemetryPolicyConfig `yaml:"telemetry,omitempty"`
-	Compaction           CompactionConfig      `yaml:"compaction,omitempty"`
-	Provenance           provenance.Policy     `yaml:"provenance,omitempty"`
+	Version               int                   `yaml:"version"`
+	CommercialMode        bool                  `yaml:"commercial_mode,omitempty"`
+	AllowUserCLIDelegate  bool                  `yaml:"allow_user_cli_delegate,omitempty"`
+	AllowedCLIDelegates   []string              `yaml:"allowed_cli_delegates,omitempty"`
+	RequirePaidAPIBilling bool                  `yaml:"require_paid_api_billing,omitempty"`
+	RequireZDR            bool                  `yaml:"require_zdr,omitempty"`
+	DefaultExecutionMode  string                `yaml:"default_execution_mode,omitempty"`
+	Concurrency           ConcurrencyConfig     `yaml:"concurrency,omitempty"`
+	Shell                 ShellConfig           `yaml:"shell,omitempty"`
+	HumanEscalation       HumanEscalationConfig `yaml:"human_escalation,omitempty"`
+	Triggers              TriggersPolicyConfig  `yaml:"triggers,omitempty"`
+	Telemetry             TelemetryPolicyConfig `yaml:"telemetry,omitempty"`
+	Compaction            CompactionConfig      `yaml:"compaction,omitempty"`
+	Provenance            provenance.Policy     `yaml:"provenance,omitempty"`
 }
 
 // ConcurrencyConfig bounds provider-aware parallel multi-agent execution per

@@ -258,6 +258,10 @@ func (r *Router) selectReviewerCandidates(
 	bypassShield bool,
 ) ([]reviewerCandidate, error) {
 	escalationOK := cart == nil || cart.EscalationAllowed()
+	isAgySubagent := func(id string) bool {
+		spec, ok := r.reg.Spec(id)
+		return ok && spec.IsAgyCLI()
+	}
 
 	findByKind := func(k provenance.ProviderKind) []store.ProviderRecord {
 		var out []store.ProviderRecord
@@ -341,7 +345,7 @@ func (r *Router) selectReviewerCandidates(
 		}
 		var out []reviewerCandidate
 		for _, p := range eligible {
-			if !r.IsArchitectFrontierProvider(p) {
+			if !r.IsArchitectFrontierProvider(p) || isAgySubagent(p.ID) {
 				continue
 			}
 			// Skip cursor_cloud_agents for read-only scratch review since remote VMs require a GitHub repo origin.
@@ -395,12 +399,18 @@ func (r *Router) selectReviewerCandidates(
 				}, rank)
 			}
 			for _, p := range findByKind(provenance.KindSubscriptionCLI) {
+				if isAgySubagent(p.ID) {
+					continue
+				}
 				addTierUp(reviewerCandidate{
 					provider: p,
 					tier:     TierArchitect,
 				}, 2)
 			}
 			for _, p := range findByKind(provenance.KindUserCLIDelegate) {
+				if isAgySubagent(p.ID) {
+					continue
+				}
 				if r.IsArchitectFrontierProvider(p) {
 					addTierUp(reviewerCandidate{
 						provider: p,

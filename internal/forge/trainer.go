@@ -405,6 +405,29 @@ func TrainCartridgeAdapter(ctx context.Context, opts TrainOptions) (TrainReport,
 		return TrainReport{}, err
 	}
 
+	// Enforce strict indirect-training / evaluator-model isolation when `--promote`
+	// is requested: paid first-party APIs, non-cleared OpenRouter models, and CLI
+	// subagents can never serve as the A/B promotion gate for a LoRA adapter.
+	if opts.Promote {
+		if evalProv := strings.TrimSpace(opts.EvalProviderID); evalProv != "" && !strings.EqualFold(evalProv, "auto") {
+			if pRec, pErr := opts.Store.GetProvider(ctx, evalProv); pErr == nil {
+				if pRec.TOSClass == provenance.TOSProprietary || pRec.Kind != provenance.KindLocal {
+					if opts.Evaluator == nil {
+						return TrainReport{}, fmt.Errorf(
+							"%w: promotion evaluator provider %q (%s / %s) is not training-judge-eligible",
+							ErrCleanRoomViolation, evalProv, pRec.Kind, pRec.TOSClass,
+						)
+					}
+				}
+			}
+		}
+		if opts.Evaluator != nil {
+			if vErr := opts.Evaluator.ValidateTrainingPromotionTarget(ctx, cart, opts.EvalProviderID, opts.EvalModel); vErr != nil {
+				return TrainReport{}, fmt.Errorf("%w: %v", ErrCleanRoomViolation, vErr)
+			}
+		}
+	}
+
 	// Step 2: Resolve base_socket in clean-room sockets registry and verify license.
 	sockets := opts.Sockets
 	if sockets == nil {

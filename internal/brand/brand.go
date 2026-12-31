@@ -30,6 +30,15 @@ const (
 	// handoffs when commercial_mode is active.
 	AllowUserCLIDelegateEnvVar = "GALT_ALLOW_USER_CLI_DELEGATE"
 
+	// AllowOpenRouterTrainingEnvVar is the brand-scoped kill switch / opt-in env var
+	// governing whether an explicitly configured OpenRouter open-weight training lane
+	// may produce training-eligible records (default: false / local-only).
+	AllowOpenRouterTrainingEnvVar = "GALT_ALLOW_OPENROUTER_TRAINING"
+
+	// RawAllowOpenRouterTrainingEnvVar is the vendor-neutral kill switch alias
+	// (`ALLOW_OPENROUTER_TRAINING=false` forces local-only training eligibility).
+	RawAllowOpenRouterTrainingEnvVar = "ALLOW_OPENROUTER_TRAINING"
+
 	// CLIDelegateNoticeAckFileName records that the one-line operator CLI delegation
 	// compliance notice has been displayed for the active config directory.
 	CLIDelegateNoticeAckFileName = ".user_cli_delegate_notice_ack"
@@ -102,6 +111,18 @@ const (
 
 	// DefaultDBFileName is the SQLite store filename inside the config directory.
 	DefaultDBFileName = "store.db"
+
+	// DBPathEnvVar overrides the active SQLite database path for the current process/shell.
+	DBPathEnvVar = "GALT_DB_PATH"
+
+	// ActiveDBPointerFileName persists an operator-selected custom/experimental DB path inside ~/.config/galt.
+	ActiveDBPointerFileName = "active_db"
+
+	// DefaultDBProfilesSubdir stores named experimental database clones (`galt db clone <name>`).
+	DefaultDBProfilesSubdir = "dbs"
+
+	// DefaultDBBackupsSubdir stores WAL-consistent timestamped backups (`galt db backup` / pre-restore snapshots).
+	DefaultDBBackupsSubdir = "backups"
 
 	// DefaultProvidersFileName is the provider registry filename inside the config directory.
 	DefaultProvidersFileName = "providers.yaml"

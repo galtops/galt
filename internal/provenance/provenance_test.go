@@ -207,3 +207,148 @@ func TestClassifyOpenWeightModelRestrictedVariants(t *testing.T) {
 		}
 	}
 }
+
+func TestPinnedOpenRouterLicenseAndCommunityVariants(t *testing.T) {
+	pol := provenance.Policy{}
+
+	approved := []struct {
+		model   string
+		wantLic string
+	}{
+		{"qwen/qwen3.8-27b", provenance.LicenseApache2},
+		{"Qwen/Qwen3.8-27B-Instruct", provenance.LicenseApache2},
+		{"deepseek-ai/deepseek-v4.1-flash", provenance.LicenseMIT},
+		{"deepseek/deepseek-v4.1-flash-0324", provenance.LicenseMIT},
+		{"zai-org/glm-5.3-flash", provenance.LicenseMIT},
+	}
+	for _, tc := range approved {
+		lic, licRef, ok := provenance.ClassifyPinnedOpenRouterTrainingModel(tc.model, pol)
+		if !ok || lic != tc.wantLic || licRef == "" {
+			t.Errorf("ClassifyPinnedOpenRouterTrainingModel(%q) = (%q, %q, %v), want ok=true lic=%q",
+				tc.model, lic, licRef, ok, tc.wantLic)
+		}
+	}
+
+	rejected := []struct {
+		model   string
+		wantLic string
+	}{
+		{"qwen/qwen3.8-flash-next", provenance.LicenseQwenCommunity},
+		{"Qwen/Qwen3.8-Flash-Next-Instruct", provenance.LicenseQwenCommunity},
+		{"minimax/minimax-m3.1-flash", provenance.LicenseMiniMaxCommunity},
+		{"MiniMaxAI/MiniMax-M3-Instruct", provenance.LicenseMiniMaxCommunity},
+		{"muse/muse-spark-open", provenance.LicenseMuseModel},
+		{"deepseek/deepseek-chat", provenance.LicenseUnpinnedAlias},
+		{"deepseek/deepseek-reasoner", provenance.LicenseUnpinnedAlias},
+		{"qwen/qwen3.8-27b:free", provenance.LicenseUnpinnedAlias},
+		{"qwen/qwen3.8-27b:latest", provenance.LicenseUnpinnedAlias},
+		{"openrouter/auto", provenance.LicenseUnpinnedAlias},
+		{"coder-deep", provenance.LicenseUnpinnedAlias},
+	}
+	for _, tc := range rejected {
+		lic, _, ok := provenance.ClassifyPinnedOpenRouterTrainingModel(tc.model, pol)
+		if ok || lic != tc.wantLic {
+			t.Errorf("ClassifyPinnedOpenRouterTrainingModel(%q) = (%q, %v), want ok=false lic=%q",
+				tc.model, lic, ok, tc.wantLic)
+		}
+	}
+}
+
+func TestEvaluatePreservesModelSPDXAndEnforcesOriginAndJudgeGates(t *testing.T) {
+	// 1. MIT model running under an Apache-2.0 Cartridge must retain MIT (never overwritten).
+	mitDec, err := provenance.Evaluate(provenance.Input{
+		ProviderTOS:        provenance.TOSOpenPermissive,
+		OriginClass:        provenance.OriginLocalOllama,
+		BillingPrivacyTier: provenance.PrivacyLocal,
+		ModelName:          "deepseek-r1:14b",
+		DeclaredLicense:    provenance.LicenseApache2,
+		VerifyStatus:       provenance.VerifyPassed,
+		RequestedTrainable: true,
+	})
+	if err != nil {
+		t.Fatalf("Evaluate MIT local: %v", err)
+	}
+	if mitDec.SourceLicense != provenance.LicenseMIT || !mitDec.TrainingEligible || !mitDec.TrainingJudgeEligible {
+		t.Fatalf("expected MIT preserved with training_eligible=true, got %+v", mitDec)
+	}
+
+	// 2. Non-trainable origins & unpaid tiers always fail closed even if caller passes TOSOpenPermissive.
+	nonTrainOrigins := []provenance.OriginClass{
+		provenance.OriginPaidAPIFirstParty,
+		provenance.OriginOpenRouterClosed,
+		provenance.OriginAgySubagent,
+		provenance.OriginCLISubagent,
+		provenance.OriginUnknown,
+	}
+	for _, oc := range nonTrainOrigins {
+		dec, err := provenance.Evaluate(provenance.Input{
+			ProviderTOS:        provenance.TOSOpenPermissive,
+			OriginClass:        oc,
+			BillingPrivacyTier: provenance.PrivacyPaidZDR,
+			ModelName:          "qwen3.8:27b",
+			VerifyStatus:       provenance.VerifyPassed,
+			RequestedTrainable: true,
+		})
+		if err != nil {
+			t.Fatalf("Evaluate(%s): %v", oc, err)
+		}
+		if dec.Trainable || dec.TrainingEligible || dec.TrainingJudgeEligible {
+			t.Errorf("origin %q must fail closed, got %+v", oc, dec)
+		}
+	}
+
+	// 3. Opt-in OpenRouter open-weight lane succeeds ONLY when kill switch is enabled,
+	// 4-flag pre/post-flight verification succeeded, privacy is paid_zdr, and model is pinned.
+	orBlockedByKillSwitch, err := provenance.Evaluate(provenance.Input{
+		ProviderTOS:                provenance.TOSOpenPermissive,
+		OriginClass:                provenance.OriginOpenRouterOpenWeight,
+		BillingPrivacyTier:         provenance.PrivacyPaidZDR,
+		ModelName:                  "qwen/qwen3.8-27b",
+		ServedModelVersion:         "qwen/qwen3.8-27b-202611",
+		VerifyStatus:               provenance.VerifyPassed,
+		RequestedTrainable:         true,
+		OpenRouterTrainingVerified: true,
+		LicensePolicy:              provenance.Policy{}, // default AllowOpenRouterTraining = false
+	})
+	if err != nil {
+		t.Fatalf("Evaluate OR kill-switch: %v", err)
+	}
+	if orBlockedByKillSwitch.TrainingEligible || orBlockedByKillSwitch.TrainingJudgeEligible {
+		t.Fatalf("expected default ALLOW_OPENROUTER_TRAINING=false to block training eligibility, got %+v", orBlockedByKillSwitch)
+	}
+
+	orCleared, err := provenance.Evaluate(provenance.Input{
+		ProviderTOS:                provenance.TOSOpenPermissive,
+		OriginClass:                provenance.OriginOpenRouterOpenWeight,
+		BillingPrivacyTier:         provenance.PrivacyPaidZDR,
+		ModelName:                  "qwen/qwen3.8-27b",
+		ServedModelVersion:         "qwen/qwen3.8-27b-202611",
+		VerifyStatus:               provenance.VerifyPassed,
+		RequestedTrainable:         true,
+		OpenRouterTrainingVerified: true,
+		LicensePolicy:              provenance.Policy{AllowOpenRouterTraining: true},
+	})
+	if err != nil {
+		t.Fatalf("Evaluate OR cleared: %v", err)
+	}
+	if !orCleared.TrainingEligible || !orCleared.TrainingJudgeEligible || orCleared.SourceLicense != provenance.LicenseApache2 {
+		t.Fatalf("expected cleared pinned OpenRouter run to pass, got %+v", orCleared)
+	}
+
+	// 4. JudgeTainted blocks training without setting ProprietaryLineage (keeping local RAG clean).
+	judgeDec, err := provenance.Evaluate(provenance.Input{
+		ProviderTOS:        provenance.TOSOpenPermissive,
+		OriginClass:        provenance.OriginLocalOllama,
+		BillingPrivacyTier: provenance.PrivacyLocal,
+		ModelName:          "qwen3.8:27b",
+		VerifyStatus:       provenance.VerifyPassed,
+		RequestedTrainable: true,
+		JudgeTainted:       true,
+	})
+	if err != nil {
+		t.Fatalf("Evaluate JudgeTainted: %v", err)
+	}
+	if judgeDec.TrainingEligible || judgeDec.Trainable || judgeDec.ProprietaryLineage {
+		t.Fatalf("expected JudgeTainted to block training while keeping ProprietaryLineage=false, got %+v", judgeDec)
+	}
+}

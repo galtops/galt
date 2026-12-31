@@ -968,6 +968,10 @@ func (b *Batcher) executeFrontierLevel(
 			vRes := verByTag[u.CapabilityTag]
 			unitUsage := splitBatchUsage(delRes.Usage, k, idx)
 
+			servedVer := strings.TrimSpace(delRes.DownstreamModel)
+			if servedVer == "" {
+				servedVer = resolvedModel
+			}
 			execRec, recErr := b.rt.Store().RecordExecution(ctx, store.ExecutionRecord{
 				ParentExecutionID:     it.parentExecID,
 				ProjectName:           b.rt.ProjectName(),
@@ -975,6 +979,10 @@ func (b *Batcher) executeFrontierLevel(
 				CapabilityTag:         u.CapabilityTag,
 				ProviderID:            frontierProv.ID,
 				ModelName:             resolvedModel,
+				RequestedModel:        resolvedModel,
+				ServedModelVersion:    servedVer,
+				OriginClass:           delRes.OriginClass,
+				BillingPrivacyTier:    delRes.BillingPrivacyTier,
 				RecipeIDs:             combinedHintIDs,
 				PromptTokens:          unitUsage.PromptTokens,
 				OutputTokens:          unitUsage.OutputTokens,
@@ -1322,6 +1330,9 @@ func (b *Batcher) selectArchitectProvider(ctx context.Context, requested string,
 
 	if reqLower == TierHintFrontier || reqLower == router.TierArchitect {
 		for _, p := range eligible {
+			if sp, ok := b.rt.Registry().Spec(p.ID); ok && sp.IsAgyCLI() {
+				continue
+			}
 			if b.rt.IsArchitectFrontierProvider(p) {
 				return p, nil
 			}
@@ -1339,6 +1350,9 @@ func (b *Batcher) selectArchitectProvider(ctx context.Context, requested string,
 	spec, exists := b.rt.Registry().Spec(reqTrim)
 	if !exists {
 		return store.ProviderRecord{}, fmt.Errorf("%w: unknown architect provider %q", router.ErrProviderIneligible, reqTrim)
+	}
+	if spec.IsAgyCLI() {
+		return store.ProviderRecord{}, fmt.Errorf("%w: agy subagent %q cannot be wrapped as a bare JSON planner", providers.ErrCLIBareCompletionForbidden, reqTrim)
 	}
 	if b.rt.CommercialMode() && provenance.IsCLIDelegateKind(spec.Kind) {
 		if del, ok := b.rt.Registry().CLIDelegate(reqTrim); ok {

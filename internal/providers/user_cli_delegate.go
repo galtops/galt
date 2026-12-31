@@ -170,8 +170,20 @@ func ValidateOfficialCLIBinary(command []string) error {
 		lower := strings.ToLower(filepath.ToSlash(strings.TrimSpace(arg)))
 		if strings.Contains(lower, ".claude/") || strings.HasSuffix(lower, ".claude.json") ||
 			strings.Contains(lower, ".codex/") || strings.Contains(lower, ".cursor/") ||
+			strings.Contains(lower, ".gemini/") || strings.Contains(lower, "antigravity-cli/") ||
+			strings.Contains(lower, "antigravity/") ||
 			strings.Contains(lower, "application_default_credentials.json") {
 			return fmt.Errorf("%w: command arguments must never read or forward vendor credential files (%q)", ErrCLIDelegateInvalidBinary, arg)
+		}
+		flagName := lower
+		if eq := strings.IndexByte(flagName, '='); eq > 0 {
+			flagName = flagName[:eq]
+		}
+		switch flagName {
+		case "--auth-token", "--oauth-token", "--access-token", "--refresh-token",
+			"--token", "--token-file", "--api-key", "--cookie", "--cookies", "--cookie-jar",
+			"--credentials", "--credentials-file":
+			return fmt.Errorf("%w: command arguments must never inject OAuth tokens, API keys, or cookies (%q)", ErrCLIDelegateInvalidBinary, arg)
 		}
 	}
 	return nil
